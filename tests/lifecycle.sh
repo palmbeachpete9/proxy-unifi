@@ -110,7 +110,7 @@ SH
 cat > "$T/root/bin/amnezia-box" <<'SH'
 #!/bin/sh
 case "${1:-}" in
-    version) echo 'sing-box version proxy-unifi-awg-1.1.0' ;;
+    version) echo 'sing-box version proxy-unifi-awg-3.1.20261116' ;;
     check)
         shift
         [ "${1:-}" = -c ] || exit 2
