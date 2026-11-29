@@ -13,6 +13,8 @@ concurrency:
 env:
   AMNEZIA_BOX_COMMIT: 16724484cfa00d9b2c14d8280dc055564e2e12ba
   AMNEZIAWG_GO_VERSION: v3.1.20261116
+  BROTLI_VERSION: v1.2.7
+  COMPRESS_VERSION: v1.20.2
   EDWARDS25519_VERSION: v1.2.0
   GO_CHI_VERSION: v5.3.2
   X_CRYPTO_VERSION: v0.59.0
@@ -50,12 +52,16 @@ jobs:
           go get \
             "filippo.io/edwards25519@${EDWARDS25519_VERSION}" \
             "github.com/amnezia-vpn/amneziawg-go/v3@${AMNEZIAWG_GO_VERSION}" \
+            "github.com/andybalholm/brotli@${BROTLI_VERSION}" \
+            "github.com/klauspost/compress@${COMPRESS_VERSION}" \
             "github.com/go-chi/chi/v5@${GO_CHI_VERSION}" \
             "golang.org/x/crypto@${X_CRYPTO_VERSION}" \
             "golang.org/x/net@${X_NET_VERSION}" \
             "golang.org/x/sys@${X_SYS_VERSION}"
           test "$(go list -m -f '{{.Version}}' github.com/amnezia-vpn/amneziawg-go/v3)" = "$AMNEZIAWG_GO_VERSION"
           test "$(go list -m -f '{{.Version}}' filippo.io/edwards25519)" = "$EDWARDS25519_VERSION"
+          test "$(go list -m -f '{{.Version}}' github.com/andybalholm/brotli)" = "$BROTLI_VERSION"
+          test "$(go list -m -f '{{.Version}}' github.com/klauspost/compress)" = "$COMPRESS_VERSION"
           test "$(go list -m -f '{{.Version}}' github.com/go-chi/chi/v5)" = "$GO_CHI_VERSION"
           test "$(go list -m -f '{{.Version}}' golang.org/x/crypto)" = "$X_CRYPTO_VERSION"
           test "$(go list -m -f '{{.Version}}' golang.org/x/net)" = "$X_NET_VERSION"
