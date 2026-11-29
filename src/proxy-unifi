@@ -78,7 +78,7 @@ SINGBOX_RELEASES="https://github.com/SagerNet/sing-box/releases"
 # once a 1.14+ release is checked on a gateway.
 SINGBOX_TAG="v1.13.21"
 AWG_CORE_RELEASES="https://github.com/palmbeachpete9/proxy-unifi/releases"
-AWG_CORE_VERSION="1.1.0"
+AWG_CORE_VERSION="3.1.20261116"
 AWG_CORE_TAG="awg-core-v${AWG_CORE_VERSION}"
 # Xray's latest stable release (v26.3.27) is in the vulnerable range for
 # GHSA-5wf9-h793-w73c. Prefer a newer stable release when one exists, but never
@@ -811,9 +811,9 @@ xray_min_safe_sha256() {
 
 awg_core_sha256() {
     case "$1" in
-        amd64) echo "70f5a34514a25ab53ccc47011a8be11a2a497df08f1a0d90117708c92876202e" ;;
-        arm64) echo "68cd53823b7a6e386c161ce08e194a5b061a27ffc058b6dfbc480abf1eb63f52" ;;
-        armv7) echo "7a547f4ded5e4fe90bbdcabc9bfe20383140a7e397c54a02494715729a381aa7" ;;
+        amd64) echo "f549b75aa42fe6a43164971f25738853d3c93c81194fb9c06a809f7ba686e591" ;;
+        arm64) echo "9ead83f8494c43a0fcb71949fac4dde45a862e9961b3a4d993c80b66dcde0934" ;;
+        armv7) echo "8e7749321f42fa3f2f6374a258602872aff5071495fe0b718a41ab202e7cc3bd" ;;
         *) return 1 ;;
     esac
 }
