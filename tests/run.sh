@@ -215,9 +215,9 @@ PY
 
     # A failed AmneziaWG update must not leave an older core accepted.
     _aw="$(mktemp -d)"
-    printf '#!/bin/sh\necho "sing-box version proxy-unifi-awg-1.0.0"\n' > "$_aw/amnezia-box"; chmod 755 "$_aw/amnezia-box"
+    printf '#!/bin/sh\necho "sing-box version proxy-unifi-awg-1.1.0"\n' > "$_aw/amnezia-box"; chmod 755 "$_aw/amnezia-box"
     {
-        echo "ABIN='$_aw/amnezia-box'; AWG_CORE_VERSION=1.1.0"
+        echo "ABIN='$_aw/amnezia-box'; AWG_CORE_VERSION=3.1.20261116"
         echo 'fatal() { exit 1; }; cmd_install_awg() { return 1; }'
         fn_src _awg_version_ok ensure_awg
         echo 'ensure_awg'
@@ -309,10 +309,10 @@ SH
 [ "$(xray_min_safe_sha256 arm64-v8a)" = 89cfe01674d7c9f6847b7dd9389537be9acb3b9dc3c6cb9fdeba87a3e4e57fc1 ]
 [ "$(xray_min_safe_sha256 arm32-v7a)" = c623b8d08d02d7a20be697619fde11c6745efb08ac5cb332ab0ff15fe567aad6 ]
 ! xray_min_safe_sha256 mips >/dev/null 2>&1
-[ "$AWG_CORE_VERSION" = 1.1.0 ]
-[ "$(awg_core_sha256 amd64)" = 70f5a34514a25ab53ccc47011a8be11a2a497df08f1a0d90117708c92876202e ]
-[ "$(awg_core_sha256 arm64)" = 68cd53823b7a6e386c161ce08e194a5b061a27ffc058b6dfbc480abf1eb63f52 ]
-[ "$(awg_core_sha256 armv7)" = 7a547f4ded5e4fe90bbdcabc9bfe20383140a7e397c54a02494715729a381aa7 ]
+[ "$AWG_CORE_VERSION" = 3.1.20261116 ]
+[ "$(awg_core_sha256 amd64)" = f549b75aa42fe6a43164971f25738853d3c93c81194fb9c06a809f7ba686e591 ]
+[ "$(awg_core_sha256 arm64)" = 9ead83f8494c43a0fcb71949fac4dde45a862e9961b3a4d993c80b66dcde0934 ]
+[ "$(awg_core_sha256 armv7)" = 8e7749321f42fa3f2f6374a258602872aff5071495fe0b718a41ab202e7cc3bd ]
 ! awg_core_sha256 mips >/dev/null 2>&1
 xray_tag_at_least v26.7.11 v26.7.11
 xray_tag_at_least v27.1.1 v26.7.11
@@ -329,7 +329,7 @@ SH
     cat > "$_ad/package/amnezia-box" <<'SH'
 #!/bin/sh
 [ "${1:-}" = version ] || exit 2
-echo 'sing-box version proxy-unifi-awg-1.1.0'
+echo 'sing-box version proxy-unifi-awg-3.1.20261116'
 SH
     chmod 0755 "$_ad/package/amnezia-box"
     python3 - "$_ad/good.tgz" "$_ad/package" "$_ad/bad.tgz" <<'PY'
@@ -344,7 +344,7 @@ PY
     cat > "$_ad/install-awg.sh" <<'SH'
 set -eu
 BIN_DIR="$WORK/bin"; ABIN="$BIN_DIR/amnezia-box"; RUN_DIR=""
-AWG_CORE_VERSION=1.1.0; AWG_CORE_TAG=awg-core-v1.1.0
+AWG_CORE_VERSION=3.1.20261116; AWG_CORE_TAG=awg-core-v3.1.20261116
 AWG_CORE_RELEASES=https://invalid.example
 have() { command -v "$1" >/dev/null 2>&1; }
 sb_arch() { echo arm64; }
@@ -368,7 +368,7 @@ SH
     cat >> "$_ad/install-awg.sh" <<'SH'
 cmd_install_awg
 [ -x "$ABIN" ]
-"$ABIN" version | grep -q 'proxy-unifi-awg-1.1.0'
+"$ABIN" version | grep -q 'proxy-unifi-awg-3.1.20261116'
 [ ! -e "$ABIN.new" ] && [ ! -e "$ABIN.bak" ] && [ ! -e "$ABIN.bak.new" ]
 SH
     _good_digest="$(sha256_of "$_ad/good.tgz")"
@@ -2487,6 +2487,8 @@ PY
     # The project-owned AWG core is published for Linux only, under the same
     # pinned digest the gateway installer enforces.
     [ "$_sos" = linux ] || return 0
+    # Release validation supplies the executable before its archives are published.
+    [ -x "${PROXY_UNIFI_AWG_CORE:-}" ] && return 0
     _av="$(sed -n 's/^AWG_CORE_VERSION="\([^"]*\)"/\1/p' "$SRC/proxy-unifi")"
     _awant="$(sed -n "/^awg_core_sha256() {/,/^}/s/^ *$_sa) echo \"\([0-9a-f]*\)\".*/\1/p" "$SRC/proxy-unifi")"
     _aname="proxy-unifi-amnezia-box-${_av}-linux-${_sa}"
