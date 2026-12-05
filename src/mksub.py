@@ -1147,9 +1147,10 @@ def _migrate_selection_scheme(old, active_link_file):
 
 def cmd_extract(args):
     cat = _load(args.file)
-    nd = next((node for node in cat.get("nodes", []) if node.get("n") == args.index), None)
+    key, value = ("id", args.id) if getattr(args, "id", "") else ("n", args.index)
+    nd = next((node for node in cat.get("nodes", []) if node.get(key) == value), None)
     if nd is None:
-        die("no node #%d in subscription" % args.index)
+        die("no such node in the subscription")
     kind = "pool" if (nd.get("kind") == "pool" or nd.get("scheme") == "json") else "link"
     sys.stdout.write("%s\t%s\t%s\t%s\n" % (
         nd.get("id", ""), "1" if nd.get("recognized") else "0",
@@ -1236,7 +1237,8 @@ def main():
 
     extract = sub.add_parser("extract")
     extract.add_argument("--file", required=True)
-    extract.add_argument("--index", type=int, required=True)
+    extract.add_argument("--index", type=int, default=0)
+    extract.add_argument("--id", default="")
     extract.add_argument("--meta-file", required=True)
     extract.add_argument("--payload-file", default="")
     extract.set_defaults(fn=cmd_extract)

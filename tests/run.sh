@@ -641,6 +641,12 @@ parser_tests() {
         bad "share-link options map to what the cores support"
         printf '%s\n' "$_options_test"
     fi
+    if _menu_guard_test="$(python3 "$ROOT/tests/test_menu_guards.py" 2>&1)"; then
+        ok "menu answers apply to what was shown and menu scratch is cleaned up"
+    else
+        bad "menu answers apply to what was shown and menu scratch is cleaned up"
+        printf '%s\n' "$_menu_guard_test"
+    fi
     KEY=cvttX9u3nd7XD16gF4LJ09KjFZ0ZN4x9nk2TQePX5jk
     VM="vmess://$(printf '{"add":"h","port":443,"id":"b831381d-6324-4d53-ad4f-8cda48b30811","net":"ws","tls":"tls","host":"h","path":"/w"}' | base64 | tr -d '\n')"
     SS16="$(ss_test_key 16)"; SS32="$(ss_test_key 32)"; SS15="$(ss_test_key 15)"
