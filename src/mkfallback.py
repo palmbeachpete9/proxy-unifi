@@ -86,13 +86,16 @@ def cmd_add(args):
     nodes = load_pool(args.pool)
     if len(nodes) >= MAX_POOL:
         die("the pool holds at most %d nodes" % MAX_POOL)
-    nd = next((n for n in mksub._load(args.catalog)["nodes"] if n["n"] == args.index), None)
+    # By id: the node that was listed, wherever a refresh has moved it since.
+    key, value = ("id", args.id) if args.id else ("n", args.index)
+    nd = next((n for n in mksub._load(args.catalog)["nodes"] if n[key] == value), None)
     if nd is None:
-        die("no node #%d in this subscription" % args.index)
+        die("that node left the subscription when its list was refreshed" if args.id
+            else "no node #%d in this subscription" % args.index)
     if not nd.get("recognized"):
-        die("node #%d is not supported" % args.index)
+        die("node #%d is not supported" % nd["n"])
     if any(e["sub"] == args.sub and e["meta"]["id"] == nd["id"] for e in nodes):
-        die("node #%d is already in the pool" % args.index)
+        die("node #%d is already in the pool" % nd["n"])
     position = args.position or len(nodes) + 1
     if not 1 <= position <= len(nodes) + 1:
         die("position must be 1-%d" % (len(nodes) + 1))
@@ -448,7 +451,9 @@ def main():
     a = sub.add_parser("add", parents=[pool])
     a.add_argument("--sub", required=True)
     a.add_argument("--catalog", required=True)
-    a.add_argument("--index", type=int, required=True)
+    target = a.add_mutually_exclusive_group(required=True)
+    target.add_argument("--index", type=int)
+    target.add_argument("--id", default="")
     a.add_argument("--position", type=int, default=0)
     a.set_defaults(fn=cmd_add)
 

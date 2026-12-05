@@ -23,7 +23,7 @@ def function(name):
 
 FUNCTIONS = "".join(function(name) for name in (
     "settings_defaults", "_uint", "_in_range", "load_settings", "atomic_write",
-    "save_settings", "locked_call", "_fallback_timing_ok", "fallback_set_timing",
+    "save_settings", "cleanup_traps", "menu_still_shown", "locked_call", "_fallback_timing_ok", "fallback_set_timing",
     "fallback_install", "fallback_toggle_return", "fallback_switch", "fallback_set",
     "sub_set_interval", "_sub_check_ua", "sub_set_user_agent",
 ))

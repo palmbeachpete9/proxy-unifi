@@ -110,6 +110,12 @@ static_tests() {
         bad "locked menu actions preserve current unrelated settings"
         printf '%s\n' "$_settings_test"
     fi
+    if _menu_guard_test="$(python3 "$ROOT/tests/test_menu_guards.py" 2>&1)"; then
+        ok "menu answers apply to what was shown and menu scratch is cleaned up"
+    else
+        bad "menu answers apply to what was shown and menu scratch is cleaned up"
+        printf '%s\n' "$_menu_guard_test"
+    fi
     if _import_test="$(python3 "$ROOT/tests/test_import_snapshot.py" 2>&1)"; then
         ok "JSON imports validate and retain one bounded input snapshot"
     else
