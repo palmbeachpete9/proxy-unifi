@@ -805,6 +805,19 @@ PY
   printf '1\n2\n\n0\n'; } | menu_input > "$T/fb-add-race.out" 2>&1
 python3 -c 'import json,sys; n=json.load(open(sys.argv[1]))["nodes"]
 assert [(e["meta"]["label"], e["missing"]) for e in n] == [("two-b", False), ("two-a", True)], n' "$T/root/etc/fallback.json"
+# "Remove" names a position in the pool shown: a pool changed meanwhile is
+# refused and nothing is removed.
+{ printf '3\n3\n'; sleep 2
+  python3 - "$T/root/etc/fallback.json" <<'PY'
+import json, sys
+pool = json.load(open(sys.argv[1]))
+pool["nodes"].reverse()
+json.dump(pool, open(sys.argv[1], "w"))
+PY
+  printf '1\n\n0\n'; } | menu_input > "$T/fb-remove-race.out" 2>&1
+grep -q 'fallback pool changed while you were choosing' "$T/fb-remove-race.out"
+python3 -c 'import json,sys; n=json.load(open(sys.argv[1]))["nodes"]
+assert [e["meta"]["label"] for e in n] == ["two-a", "two-b"], n' "$T/root/etc/fallback.json"
 # Removing the active node from the pool says what happens next, and the next
 # check moves to the best pool node. Subscription 3 is a copy of 2.
 cp -Rp "$T/root/etc/subscription/2" "$T/root/etc/subscription/3"
