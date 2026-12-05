@@ -369,8 +369,8 @@ GEO_WAS_ACTIVE=0
 ensure_run_dir() {
     [ -n "$RUN_DIR" ] && [ -d "$RUN_DIR" ] && return 0
     mkdir -p "$ROOT"
-    # The menu's actions run in subshells, whose exit removes nothing: they use
-    # the menu's directory, which a locked action's cleanup may have removed.
+    # The menu's actions run in subshells that share the menu's directory, and
+    # each action's cleanup removes it: recreate it under the same name.
     if [ -n "$RUN_DIR" ] && mkdir -m 700 "$RUN_DIR" 2>/dev/null; then return 0; fi
     RUN_DIR="$(mktemp -d "$ROOT/.run.XXXXXX")" || fatal "could not create private run directory"
     chmod 700 "$RUN_DIR"
@@ -625,18 +625,49 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
-locked_call() {
-    # Interactive prompts happen before this wrapper is entered. This prevents
-    # an idle terminal from blocking the scheduled subscription refresh timer.
-    # dash does not inherit EXIT traps into (...) action subshells, so install
-    # the cleanup contract again here before any mutating function can fatal().
+# dash does not inherit traps into (...) subshells: each menu action installs
+# the cleanup contract again as its first step, so a hang-up (SSH closed) or
+# Ctrl-C at any prompt or in the editor still removes its private files.
+cleanup_traps() {
     trap 'on_exit $?' EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
     trap 'exit 129' HUP
+}
+
+# Private scratch (menu copies of links and lists, AmneziaWG editor drafts) that
+# a crash or power loss left behind. Nothing legitimate stays this old.
+scratch_sweep() {
+    find "$ROOT" -maxdepth 1 -name '.run.*' -mmin +720 -exec rm -rf {} + 2>/dev/null || true
+    [ ! -d "$AWG_DRAFT_DIR" ] || find "$AWG_DRAFT_DIR" -type f -mmin +720 -exec rm -f {} + 2>/dev/null || true
+}
+
+# What a menu showed before its question: "<id> <URL fingerprint>" of the
+# subscription chosen, the pool file's fingerprint. Set only by the menu.
+SHOWN_SUB=""
+SHOWN_POOL=""
+sub_fp() {   # <subscription id>
+    if [ -f "$SUB_DIR/$1/url.txt" ]; then printf '%s %s\n' "$1" "$(sha256_of "$SUB_DIR/$1/url.txt")"
+    else printf '%s gone\n' "$1"; fi
+}
+pool_fp() { if [ -f "$FB_POOL" ]; then sha256_of "$FB_POOL"; else echo none; fi; }
+# An answer applies only to what was shown: another session may have removed,
+# replaced or reordered it while the menu waited.
+menu_still_shown() {
+    [ -z "${SHOWN_SUB:-}" ] || [ "$(sub_fp "${SHOWN_SUB%% *}")" = "$SHOWN_SUB" ] \
+        || fatal "subscription ${SHOWN_SUB%% *} changed while you were choosing; nothing was changed"
+    [ -z "${SHOWN_POOL:-}" ] || [ "$(pool_fp)" = "$SHOWN_POOL" ] \
+        || fatal "the fallback pool changed while you were choosing; nothing was changed"
+}
+
+locked_call() {
+    # Interactive prompts happen before this wrapper is entered. This prevents
+    # an idle terminal from blocking the scheduled subscription refresh timer.
+    cleanup_traps
     set -e
     acquire_lock
     recover_transaction
+    menu_still_shown
     # Prompts run unlocked. Another process may have committed settings while
     # this menu was waiting, so apply the requested delta to the current state.
     settings_defaults
@@ -2157,6 +2188,7 @@ rebuild_active_config() {
 }
 
 boot_recover() {
+    scratch_sweep
     install_service
     rebuild_active_config
     if { [ -f "$CONFIG" ] || [ -f "$POOL_DIR/99-overlay.json" ]; } \
@@ -3545,7 +3577,7 @@ cmd_menu() {
     need_root
     # Repair an interrupted transaction before displaying any persisted state,
     # but release the lock before waiting for the user's first selection.
-    ( locked_call true ) || fatal "could not recover interrupted state"
+    ( locked_call scratch_sweep ) || fatal "could not recover interrupted state"
     ( locked_call sub_migrate ) || fatal "could not move the subscription to its new layout"
     ensure_run_dir                   # shared by the actions, removed when the menu exits
     _menu_version="$(cat "$VERSION_FILE" 2>/dev/null || true)"
@@ -3563,34 +3595,34 @@ cmd_menu() {
         fi
         case "$sel" in
             0)  exit 0 ;;
-            1)  ( fallback_confirm_manual || exit 0
+            1)  ( cleanup_traps; fallback_confirm_manual || exit 0
                   printf 'Paste proxy link (vless/vmess/trojan/ss/hysteria2/tuic): '; read -r _l || true
                   if [ -n "${_l:-}" ]; then locked_call cmd_import "$_l"; else c_ylw "No link entered."; fi ) ;;
-            2)  ( menu_sub ) ;;
-            3)  ( menu_fallback ) ;;
-            4)  ( menu_awg ) ;;
-            5)  ( menu_import_json ) ;;
-            6)  ( cmd_config ) ;;
-            7)  ( cmd_wg_config ) ;;
-            8)  ( printf 'Regenerate keys? This breaks the current UniFi VPN Client until you re-paste the new config. [y/N]: '
+            2)  ( cleanup_traps; menu_sub ) ;;
+            3)  ( cleanup_traps; menu_fallback ) ;;
+            4)  ( cleanup_traps; menu_awg ) ;;
+            5)  ( cleanup_traps; menu_import_json ) ;;
+            6)  ( cleanup_traps; cmd_config ) ;;
+            7)  ( cleanup_traps; cmd_wg_config ) ;;
+            8)  ( cleanup_traps; printf 'Regenerate keys? This breaks the current UniFi VPN Client until you re-paste the new config. [y/N]: '
                   read -r _c || true
                   if [ "${_c:-}" = "y" ]; then locked_call cmd_regen_keys; else c_ylw "Cancelled."; fi ) ;;
-            9)  ( menu_wg_settings ) ;;
-            10) ( cmd_ping ) ;;
-            11) ( menu_set_ping ) ;;
-            12) ( locked_call menu_start ) ;;
-            13) ( locked_call menu_stop ) ;;
-            14) ( locked_call menu_restart ) ;;
-            15) ( cmd_status ) ;;
-            16) ( printf 'Lines to show [100]: '; read -r _n || true
+            9)  ( cleanup_traps; menu_wg_settings ) ;;
+            10) ( cleanup_traps; cmd_ping ) ;;
+            11) ( cleanup_traps; menu_set_ping ) ;;
+            12) ( cleanup_traps; locked_call menu_start ) ;;
+            13) ( cleanup_traps; locked_call menu_stop ) ;;
+            14) ( cleanup_traps; locked_call menu_restart ) ;;
+            15) ( cleanup_traps; cmd_status ) ;;
+            16) ( cleanup_traps; printf 'Lines to show [100]: '; read -r _n || true
                   case "${_n:-}" in ""|*[!0-9]*) _n=100 ;; esac
                   cmd_logs -n "$_n" --no-pager ) ;;
-            17) ( locked_call menu_autostart enable ) ;;
-            18) ( locked_call menu_autostart disable ) ;;
-            19) ( menu_bench ) ;;
-            20) ( menu_updates ) || { [ $? != 10 ] || { c_grn "proxy-unifi was updated: run 'proxy' again."; exit 0; }; } ;;
+            17) ( cleanup_traps; locked_call menu_autostart enable ) ;;
+            18) ( cleanup_traps; locked_call menu_autostart disable ) ;;
+            19) ( cleanup_traps; menu_bench ) ;;
+            20) ( cleanup_traps; menu_updates ) || { [ $? != 10 ] || { c_grn "proxy-unifi was updated: run 'proxy' again."; exit 0; }; } ;;
             21) printf 'Really uninstall the service + boot hook? [y/N]: '; read -r _c || true
-                if [ "${_c:-}" = "y" ]; then ( locked_call cmd_uninstall ); pause; exit 0; else c_ylw "Cancelled."; fi ;;
+                if [ "${_c:-}" = "y" ]; then ( cleanup_traps; locked_call cmd_uninstall ); pause; exit 0; else c_ylw "Cancelled."; fi ;;
             *)  c_red "Invalid selection." ;;
         esac
         pause
@@ -3962,6 +3994,10 @@ menu_fallback() {
     if [ "$FALLBACK" = on ]; then _fo="ON"; else _fo="off"; fi
     if [ "$FB_RETURN" = on ]; then _fr="returns to higher priority"; else _fr="stays on the node it switched to"; fi
     echo "Fallback: $_fo — $(fallback_timing_text), $_fr"
+    # Remove and reorder name positions in the pool shown; adding inserts into
+    # the pool as it is when saving. ponytail: a refresh that re-points pool
+    # nodes also changes this; the answer is then refused, never misapplied.
+    _pool_shown="$(pool_fp)"
     fallback_show
     echo
     echo " 1. Set up a new pool (wizard)"
@@ -3979,9 +4015,11 @@ menu_fallback() {
     case "${_s:-0}" in
         1) fallback_wizard ;;
         2) fallback_menu_add ;;
-        3) printf 'Position to remove: '; read -r _fp || true
+        3) SHOWN_POOL="$_pool_shown"
+           printf 'Position to remove: '; read -r _fp || true
            if [ -n "${_fp:-}" ]; then locked_call fallback_remove "$_fp"; else c_ylw "Cancelled."; fi ;;
-        4) printf 'New order (e.g. 2 1 3): '; read -r _fo || true
+        4) SHOWN_POOL="$_pool_shown"
+           printf 'New order (e.g. 2 1 3): '; read -r _fo || true
            # shellcheck disable=SC2086 # each position is its own argument
            if [ -z "${_fo:-}" ]; then c_ylw "Unchanged."
            elif _fallback_positions_ok "$_fo"; then locked_call fallback_order $_fo; fi ;;
@@ -4036,17 +4074,19 @@ fallback_ask_timing() {
     esac
 }
 
-# Pick a node into a pool file; 1 when the user cancels.
+# Pick a node into a pool file; 1 when the user cancels. Sets _fid, _fn and
+# _node (the node's permanent id, as listed).
 fallback_pick_node() {   # <pool file> <position>
     while :; do
-        _fid="$(sub_choose)" || return 1
-        sub_list "$_fid" "$1"
+        sub_pick || return 1
+        _fid="$_id"
+        sub_show "$_fid" "$1"
         printf 'Node number (Enter = cancel): '
         read -r _fn || true
         [ -n "${_fn:-}" ] || return 1
-        case "$_fn" in *[!0-9]*) c_red "Enter the node's number."; continue ;; esac
-        if py "$MKFALLBACK" add --pool "$1" --sub "$_fid" --catalog "$SUB_DIR/$_fid/catalog.json" \
-                --index "$_fn" --position "$2"; then
+        sub_shown_node "$_fid" "$_fn" || { c_red "Enter the number of a node in the list."; continue; }
+        if py "$MKFALLBACK" add --pool "$1" --sub "$_fid" --catalog "$RUN_DIR/shown-$_fid.json" \
+                --id "$_node" --position "$2"; then
             return 0
         fi
     done
@@ -4100,7 +4140,7 @@ fallback_menu_add() {
     fallback_pick_node "$_draft" "$_fpos" || { c_ylw "Cancelled."; return 0; }
     # The pick was checked against a copy; the add runs on the pool as it is now,
     # so a refresh that changed it meanwhile is not overwritten.
-    locked_call fallback_add "$_fid" "$_fn" "$_fpos"
+    locked_call fallback_add "$_fid" "$_node" "$_fpos"
 }
 
 fallback_test() {
@@ -4138,11 +4178,11 @@ fallback_install() {   # <draft> <interval> <down> <up> <timeout> <return on|off
     fallback_set_timing "$2" "$3" "$4" "$5"     # saves the settings, commits
 }
 
-fallback_add() {   # <subscription id> <node number> <position>
+fallback_add() {   # <subscription id> <node id> <position>
     sub_valid_id "$1" || fatal "no subscription $1"
     txn_begin
     py "$MKFALLBACK" add --pool "$FB_POOL" --sub "$1" --catalog "$SUB_DIR/$1/catalog.json" \
-        --index "$2" --position "$3" || fatal "the pool is unchanged"
+        --id "$2" --position "$3" || fatal "the pool is unchanged"
     txn_commit
     c_grn "Added at position $3."
 }
@@ -4233,19 +4273,21 @@ menu_sub() {
     echo
     case "${_s:-0}" in
         1) fallback_confirm_manual || return 0
-           _id="$(sub_choose)" || return 0
-           sub_list "$_id"; echo; printf 'Node number to select: '; read -r _n || true
-           if [ -n "${_n:-}" ]; then locked_call sub_select "$_id" "$_n"; else c_ylw "Cancelled."; fi ;;
-        2) _id="$(sub_choose)" || return 0
+           sub_pick || return 0
+           sub_show "$_id"; echo; printf 'Node number to select: '; read -r _n || true
+           if [ -z "${_n:-}" ]; then c_ylw "Cancelled."
+           elif sub_shown_node "$_id" "$_n"; then locked_call sub_select "$_id" "$_n" "$_node"
+           else c_red "No node #$_n in the list shown."; fi ;;
+        2) sub_pick || return 0
            sub_list "$_id" ;;
         3) printf 'Subscription URL (https): '; read -r _u || true
            [ -n "${_u:-}" ] || { c_ylw "Cancelled."; return 0; }
            printf 'Name (Enter = from the provider): '; read -r _nm || true
            locked_call sub_add "$_u" "${_nm:-}" ;;
-        4) _id="$(sub_choose)" || return 0
+        4) sub_pick || return 0
            printf 'Remove subscription %s? [y/N]: ' "$_id"; read -r _c || true
            if [ "${_c:-}" = "y" ]; then locked_call sub_remove "$_id"; else c_ylw "Cancelled."; fi ;;
-        5) _id="$(sub_choose)" || return 0
+        5) sub_pick || return 0
            printf 'New name: '; read -r _nm || true
            if [ -n "${_nm:-}" ]; then locked_call sub_rename "$_id" "$_nm"; else c_ylw "Unchanged."; fi ;;
         6) sub_refresh_all ;;
@@ -4257,6 +4299,7 @@ menu_sub() {
                d|D) printf 'Default User-Agent [%s]: ' "$SUB_USER_AGENT"; read -r _ua || true
                     if [ -n "${_ua:-}" ]; then locked_call sub_set_user_agent "$_ua"; else c_ylw "Unchanged."; fi ;;
                *) sub_valid_id "$_w" || { c_red "no subscription $_w"; return 0; }
+                  SHOWN_SUB="$(sub_fp "$_w")"
                   printf 'User-Agent for subscription %s [%s] (Enter = the default): ' "$_w" "$(sub_ua "$_w")"
                   read -r _ua || true
                   locked_call sub_set_ua "$_w" "${_ua:-}" ;;
@@ -4359,16 +4402,41 @@ sub_migrate() {
 
 # Choose a subscription (skipped when there is only one); prints its id.
 # Prompts go to stderr: callers capture the id.
+# Prints "<id> <URL fingerprint>" of the subscription chosen, as it was listed.
 sub_choose() {
     _ids="$(sub_ids)"
     [ -n "$_ids" ] || { c_ylw "No subscriptions yet: add one first." >&2; return 1; }
-    if [ "$(printf '%s\n' "$_ids" | wc -l | tr -d ' ')" = 1 ]; then echo "$_ids"; return 0; fi
+    if [ "$(printf '%s\n' "$_ids" | wc -l | tr -d ' ')" = 1 ]; then sub_fp "$_ids"; return 0; fi
+    _fps="$(for _i in $_ids; do sub_fp "$_i"; done)"
     sub_summary >&2
     printf 'Subscription number: ' >&2
     read -r _sc || true
     [ -n "${_sc:-}" ] || { c_ylw "Cancelled." >&2; return 1; }
-    sub_valid_id "$_sc" || { c_red "no subscription $_sc" >&2; return 1; }
-    echo "$_sc"
+    case "$_sc" in *[!0-9]*) c_red "no subscription $_sc" >&2; return 1 ;; esac
+    printf '%s\n' "$_fps" | grep "^$_sc " || { c_red "no subscription $_sc" >&2; return 1; }
+}
+
+# Choose a subscription: sets _id, and SHOWN_SUB so the change that follows
+# applies only to the subscription that was listed.
+sub_pick() {
+    _pick="$(sub_choose)" || return 1
+    _id="${_pick%% *}"; SHOWN_SUB="$_pick"
+}
+
+# List a subscription's nodes from a private copy. A number typed afterwards
+# then means the node that was on screen, even if a refresh reorders the list.
+sub_show() {   # <subscription id> [pool file whose priorities to show]
+    ensure_run_dir
+    cp "$SUB_DIR/$1/catalog.json" "$RUN_DIR/shown-$1.json" 2>/dev/null \
+        || fatal "subscription $1 has no nodes yet (refresh it)"
+    sub_list "$1" "${2:-$FB_POOL}" "$RUN_DIR/shown-$1.json"
+}
+
+# The permanent id of the node that sub_show listed as <number>; sets _node.
+sub_shown_node() {   # <subscription id> <node number>
+    case "${2:-}" in ""|*[!0-9]*) return 1 ;; esac
+    _node="$(py "$MKSUB" extract --file "$RUN_DIR/shown-$1.json" --index "$2" \
+        --meta-file "$RUN_DIR/shown.meta" 2>/dev/null | cut -f1)" && [ -n "$_node" ]
 }
 
 sub_hwid() {
@@ -4442,8 +4510,8 @@ sub_add() {
     sub_list "$_new"
 }
 
-sub_list() {   # <subscription id> [pool file whose priorities to show]
-    _lc="$SUB_DIR/$1/catalog.json"
+sub_list() {   # <subscription id> [pool file whose priorities to show] [catalog copy]
+    _lc="${3:-$SUB_DIR/$1/catalog.json}"
     [ -f "$_lc" ] || fatal "subscription $1 has no nodes yet (refresh it)"
     _sel=""
     [ "$(sub_selected_sub)" != "$1" ] || _sel="$(cat "$SUB_SELECTED" 2>/dev/null || true)"
@@ -4451,18 +4519,25 @@ sub_list() {   # <subscription id> [pool file whose priorities to show]
         --pool "${2:-$FB_POOL}" --sub "$1"
 }
 
-sub_select() {   # <subscription id> <node number>
+sub_select() {   # <subscription id> <node number> [the node's id, as shown]
     sub_valid_id "${1:-}" || fatal "no subscription ${1:-}"
     case "${2:-}" in ""|*[!0-9]*) fatal "select takes a node NUMBER from the subscription list";; esac
+    case "${3:-}" in *[!0-9a-f]*) fatal "invalid node id";; esac
     _scat="$SUB_DIR/$1/catalog.json"
     [ -f "$_scat" ] || fatal "no catalog yet (refresh the subscription first)"
     txn_begin
     ensure_run_dir
     _meta="$RUN_DIR/selection.json"
     _payload="$RUN_DIR/selection.payload"
-    _row="$(py "$MKSUB" extract --file "$_scat" --index "$2" \
-        --meta-file "$_meta" --payload-file "$_payload" 2>/dev/null)" \
-        || fatal "no node #$2 in subscription $1"
+    if [ -n "${3:-}" ]; then
+        _row="$(py "$MKSUB" extract --file "$_scat" --id "$3" \
+            --meta-file "$_meta" --payload-file "$_payload" 2>/dev/null)" \
+            || fatal "node #$2 left subscription $1 when its list was refreshed; nothing was changed"
+    else
+        _row="$(py "$MKSUB" extract --file "$_scat" --index "$2" \
+            --meta-file "$_meta" --payload-file "$_payload" 2>/dev/null)" \
+            || fatal "no node #$2 in subscription $1"
+    fi
     _id="${_row%%"$TAB"*}"; _row="${_row#*"$TAB"}"
     _ok="${_row%%"$TAB"*}"; _row="${_row#*"$TAB"}"
     _reason="${_row%%"$TAB"*}"; _kind="${_row#*"$TAB"}"
