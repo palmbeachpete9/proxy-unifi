@@ -128,6 +128,12 @@ static_tests() {
         bad "ingress guard repairs INPUT ordering and preserves foreign rules"
         printf '%s\n' "$_ingress_order_test"
     fi
+    if _route_diag_test="$(python3 "$ROOT/tests/test_route_diag.py" 2>&1)"; then
+        ok "route diagnostic counts only a real 200 download"
+    else
+        bad "route diagnostic counts only a real 200 download"
+        printf '%s\n' "$_route_diag_test"
+    fi
     # ShellCheck is the slowest static check; run it alongside the others and
     # report it at the end of this tier.
     _sc_log=""
