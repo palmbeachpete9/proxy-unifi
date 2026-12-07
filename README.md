@@ -205,6 +205,13 @@ Multiplexing and UDP-over-TCP are not silently enabled because the provider serv
 must explicitly support them; forcing either option would break ordinary SS2022
 servers. Native TCP and UDP forwarding remain enabled by the core defaults.
 
+Older Shadowsocks links use an AEAD cipher: `aes-128-gcm`, `aes-256-gcm`,
+`chacha20-ietf-poly1305` and `xchacha20-ietf-poly1305` run through xray-core,
+`aes-192-gcm` and links with a plugin through sing-box. Stream ciphers (`cfb`,
+`ctr`, `rc4-md5`, `chacha20-ietf`) and `none` are refused when the link is
+listed: they do not protect the traffic against tampering. Outline keys work;
+one with a salt `prefix` is refused, since neither core supports it.
+
 ## Subscriptions and JSON pools
 
 The Subscriptions menu keeps up to 20 HTTPS subscriptions at once, each with its
