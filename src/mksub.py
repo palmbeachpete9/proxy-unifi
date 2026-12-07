@@ -37,9 +37,10 @@ import tempfile
 import unicodedata
 from urllib.parse import urlsplit, unquote, parse_qsl, urlencode, urlunsplit
 from proxylib import (die, display_width, dispatch_subcommand, is_non_public_host,
-                      terminal_emoji_fallback,
+                      terminal_emoji_fallback, b64decode_any, read_text_file,
                       nested_too_deep, xray_outbound_servers,
-                      shadowsocks_method_password, shadowsocks_engine, shadowsocks_query_error)
+                      shadowsocks_method_password, shadowsocks_engine, shadowsocks_query_error,
+                      valid_host)
 from mkjson import sanitize_provider, validate_profile
 import mksingbox
 import mkxray
@@ -73,27 +74,11 @@ _BAD = set(range(0x00, 0x20)) | {0x7f} | set(range(0x80, 0xa0)) | {
     0x2060, 0x2066, 0x2067, 0x2068, 0x2069, 0xfeff,
 }
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
-_B64_ALPHABET = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/-_=")
-
-
-def _utf8_stdout():
-    try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:
-        pass
 
 
 def _b64(text):
-    """Decode possibly-unpadded url/standard base64; None on failure."""
-    s = "".join(text.split())
-    if any(ch not in _B64_ALPHABET for ch in s):
-        return None
-    s += "=" * (-len(s) % 4)
-    try:
-        return base64.b64decode(s, altchars=b"-_", validate=True).decode("utf-8", "replace")
-    except Exception:
-        return None
+    """Provider base64 (url or standard, padded or not); None on failure."""
+    return b64decode_any(text, "replace")
 
 
 _CP1252_MOJIBAKE_CHARS = set(
@@ -182,6 +167,11 @@ def clean(s, maxlen=FIELD_MAX):
     return "".join(rendered)
 
 
+def pad(text, width):
+    """text padded with spaces to a display width (wide characters count as 2)."""
+    return text + " " * max(0, width - sum(display_width(ch) for ch in text))
+
+
 # ---- per-protocol shallow extraction --------------------------------------
 def _host_port(u):
     try:
@@ -190,6 +180,19 @@ def _host_port(u):
         # A port list (Hysteria2 port hopping) or a bad port: the generator
         # check in node_from_link decides whether the node is usable.
         return u.hostname, None
+
+
+def _canonical_provider_host(host):
+    """Use the activation generators' host spelling before destination policy.
+
+    Invalid rows belong in the catalog as unsupported entries; a parser error
+    must not print one error per row or abort a feed containing good neighbors.
+    """
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            return valid_host(host)
+    except SystemExit:
+        return None
 
 
 def _generator_refusal(link, engine):
@@ -306,11 +309,11 @@ def _canonical_link(link, parsed, legacy_vmess):
 
 
 def _ss_engine(parsed):
-    """(engine, reason, variant) mirroring direct-import engine routing."""
+    """(engine, reason, variant) mirroring direct-import engine routing. The
+    query's other options are the generator check's to judge (node_from_link)."""
     if parsed is None:
         return "", "unparseable link", ""
-    # The query's other options are the generator check's to judge (node_from_link).
-    plugin = unquote(dict(parse_qsl(parsed.query, keep_blank_values=True)).get("plugin", "")).split(";", 1)[0]
+    plugin = dict(parse_qsl(parsed.query, keep_blank_values=True)).get("plugin", "").split(";", 1)[0]
     method, password = shadowsocks_method_password(parsed)
     if not method or not password:
         return "", "unparseable Shadowsocks credentials", ""
@@ -329,9 +332,7 @@ def _profile_catalog_node(prof, label_hint="", identity_salt="",
     raw_json = json.dumps(prof, ensure_ascii=False, separators=(",", ":"))
     if len(raw_json) > MAX_PROFILE:
         return None
-    identity = dict(prof)
-    canonical = json.dumps(identity, ensure_ascii=False, sort_keys=True,
-                           separators=(",", ":"))
+    canonical = json.dumps(prof, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     if identity_salt:
         canonical += "\0" + identity_salt
     remarks = prof.get("remarks")
@@ -467,6 +468,11 @@ def node_from_link(link):
         if node["recognized"] and not node["server"]:
             node["recognized"] = False
             node["reason"] = "could not parse server host/port"
+        if node["recognized"]:
+            destination = _canonical_provider_host(destination)
+            if destination is None:
+                node["recognized"] = False
+                node["reason"] = "invalid provider destination"
         # providers return a 0.0.0.0 placeholder ("App not supported" /
         # "Limit of devices reached") to unauthorized clients -- flag it clearly
         # instead of offering a dead node.
@@ -499,6 +505,15 @@ def _meta_from_headers(headers):
         ui = headers.get("subscription-userinfo")
         if ui:
             meta["userinfo"] = clean(str(ui), 200)
+        title = str(headers.get("profile-title", "")).strip()
+        if title.lower().startswith("base64:"):
+            try:
+                title = base64.b64decode(title[7:] + "=" * (-len(title[7:]) % 4)).decode("utf-8")
+            except (ValueError, UnicodeDecodeError):
+                title = ""
+        title = clean(title, LABEL_MAX)
+        if title:
+            meta["title"] = title
     return meta
 
 
@@ -516,24 +531,11 @@ def _process_json(text, headers):
     for prof in profiles:
         if len(nodes) >= MAX_NODES:
             break
-        if not isinstance(prof, dict):
+        node = _profile_catalog_node(prof)
+        if node is None or node["id"] in seen:
             continue
-        if nested_too_deep(prof, MAX_JSON_DEPTH):
-            continue
-        raw_json = json.dumps(prof, ensure_ascii=False, separators=(",", ":"))
-        if len(raw_json) > MAX_PROFILE:
-            continue
-        identity = dict(prof)
-        canonical = json.dumps(identity, ensure_ascii=False, sort_keys=True,
-                               separators=(",", ":"))
-        nid = hashlib.sha256(canonical.encode("utf-8", "replace")).hexdigest()
-        if nid in seen:
-            continue
-        seen.add(nid)
-        label = prof.get("remarks") if isinstance(prof.get("remarks"), str) else ""
-        # classify + count balancer members; reject profiles we can't host
-        nodes.append(dict(_pool_verdict(prof), kind="pool", scheme="json", label=label,
-                          engine="xraypool", id=nid, profile=raw_json))
+        seen.add(node["id"])
+        nodes.append(node)
     for n, nd in enumerate(nodes, 1):
         nd["n"] = n
     if not nodes:
@@ -694,40 +696,34 @@ def _net():
     return _net._m
 
 
-def _public_ips(host, deadline=None):
+def _public_ips(host, deadline):
     """All validated public IPs for host (every resolved address), or die. A
     non-global/special-purpose address anywhere in the result set is rejected
     (CGNAT, private, loopback, link-local, reserved, multicast, etc.)."""
     socket, _ssl, _hc, _t, _uj = _net()
     # PROXY_UNIFI_SUB_ALLOW_PRIVATE=1 disables the SSRF guard (tests only).
     allow_private = os.environ.get("PROXY_UNIFI_SUB_ALLOW_PRIVATE") == "1"
-    if deadline is None:
-        try:
-            infos = socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)
-        except Exception as e:
-            die("could not resolve host: %s" % e)
-    else:
-        # getaddrinfo has no portable timeout. Resolve in a daemon thread and
-        # bound how long the fetch waits; a wedged libc resolver cannot hold the
-        # subscription worker past its global deadline.
-        import queue
-        import threading
-        result = queue.Queue(maxsize=1)
+    # getaddrinfo has no portable timeout. Resolve in a daemon thread and
+    # bound how long the fetch waits; a wedged libc resolver cannot hold the
+    # subscription worker past its global deadline.
+    import queue
+    import threading
+    result = queue.Queue(maxsize=1)
 
-        def resolve():
-            try:
-                result.put((socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP), None))
-            except Exception as exc:
-                result.put((None, exc))
-        thread = threading.Thread(target=resolve)
-        thread.daemon = True
-        thread.start()
-        thread.join(_remaining(deadline))
-        if thread.is_alive():
-            die("DNS resolution exceeded the subscription time budget")
-        infos, resolve_error = result.get_nowait()
-        if resolve_error is not None:
-            die("could not resolve host: %s" % resolve_error)
+    def resolve():
+        try:
+            result.put((socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP), None))
+        except Exception as exc:
+            result.put((None, exc))
+    thread = threading.Thread(target=resolve)
+    thread.daemon = True
+    thread.start()
+    thread.join(_remaining(deadline))
+    if thread.is_alive():
+        die("DNS resolution exceeded the subscription time budget")
+    infos, resolve_error = result.get_nowait()
+    if resolve_error is not None:
+        die("could not resolve host: %s" % resolve_error)
     out = []
     seen = set()
     for info in infos:
@@ -933,14 +929,6 @@ def fetch_url(url, hwid, ua):
 
 
 # ---- subcommands ----------------------------------------------------------
-def _read_secret(path):
-    try:
-        with open(path, "r", encoding="utf-8") as fh:
-            return fh.read().strip()
-    except Exception as e:
-        die("could not read %s: %s" % (path, e))
-
-
 def cmd_fetch(args):
     if args.body_file:                         # test hook: skip the network
         with open(args.body_file, "rb") as fh:
@@ -949,10 +937,10 @@ def cmd_fetch(args):
             die("body too large")
         headers = None
     else:
-        url = _read_secret(args.url_file) if args.url_file else args.url
-        if not url:
-            die("fetch needs --url-file/--url (or --body-file)")
-        hwid = _read_secret(args.hwid_file) if args.hwid_file else args.hwid
+        if not args.url_file:
+            die("fetch needs --url-file (or --body-file)")
+        url = read_text_file(args.url_file, "--url-file")
+        hwid = read_text_file(args.hwid_file, "--hwid-file") if args.hwid_file else ""
         # The per-read socket timeouts restart with every byte, so a provider
         # trickling its answer could hold the refresh forever: end it outright.
         import signal
@@ -974,6 +962,10 @@ def cmd_fetch(args):
 _HEX64 = set("0123456789abcdef")
 
 
+def _is_pool(nd):
+    return nd.get("kind") == "pool" or nd.get("scheme") == "json"
+
+
 def _validate_node(nd):
     """Validate one catalog node's shape, or die. Returns the node."""
     if not isinstance(nd, dict):
@@ -986,7 +978,7 @@ def _validate_node(nd):
     if not isinstance(nd.get("recognized"), bool):
         die("catalog node has an invalid 'recognized' flag")
     sch = nd.get("scheme")
-    if nd.get("kind") == "pool" or sch == "json":
+    if _is_pool(nd):
         # a JSON balancer/pool profile node: validate it carries raw profile JSON
         prof = nd.get("profile")
         if not isinstance(prof, str) or not prof.strip() or len(prof) > MAX_PROFILE:
@@ -1016,8 +1008,8 @@ def _load(path):
     if not isinstance(cat, dict) or not isinstance(cat.get("nodes"), list):
         die("catalog is malformed")
     if cat.get("schema") != SCHEMA_VERSION:
-        die("subscription catalog is from an older version; run a refresh "
-            "(menu -> Import or replace -> subscription -> Refresh)")
+        die("subscription catalog is from an older version; refresh it "
+            "(menu 2 -> 6. Refresh all now)")
     seen_n = set()
     seen_id = set()
     for nd in cat["nodes"]:
@@ -1029,7 +1021,7 @@ def _load(path):
         seen_n.add(nd["n"])
         seen_id.add(nd["id"])
         # A catalog saved by an earlier version may carry stale verdicts.
-        if nd.get("kind") == "pool" or nd.get("scheme") == "json":
+        if _is_pool(nd):
             try:
                 prof = json.loads(nd["profile"])
             except ValueError:
@@ -1037,7 +1029,7 @@ def _load(path):
             nd.update(_pool_verdict(prof))
         else:
             fresh = node_from_link(nd["link"])
-            if fresh is None or fresh.get("kind") == "pool" or fresh.get("scheme") == "json":
+            if fresh is None or _is_pool(fresh):
                 fresh = {"recognized": False, "reason": "no longer supported", "engine": "",
                          "variant": ""}
             nd.update({key: fresh[key] for key in ("recognized", "reason", "engine", "variant")})
@@ -1051,6 +1043,16 @@ def cmd_render(args):
         print("(no nodes in subscription)")
         return
     selected = getattr(args, "selected", "") or ""
+    # Fallback pool priorities of this subscription's nodes, shown beside them.
+    marks = {}
+    if getattr(args, "pool", "") and os.path.exists(args.pool):
+        try:
+            with open(args.pool, "r", encoding="utf-8") as fh:
+                for pos, entry in enumerate(json.load(fh).get("nodes", []), 1):
+                    if entry.get("sub") == args.sub:
+                        marks[entry["meta"]["id"]] = str(pos)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            marks = {}
     for nd in nodes:
         if not nd.get("recognized"):
             mark = "x"
@@ -1062,8 +1064,8 @@ def cmd_render(args):
         server = clean(nd.get("server", "?"), 40)
         scheme = "ss2022" if nd.get("scheme") == "ss" \
             and nd.get("variant") == "2022" else clean(nd.get("scheme", "?"), 12)
-        line = "%3d. [%s] %-9s %-24s %s" % (
-            nd.get("n", 0), mark, scheme, server, label)
+        line = "%3d. [%s] %2s %-9s %-24s %s" % (
+            nd.get("n", 0), mark, marks.get(nd.get("id"), ""), scheme, server, label)
         if nd.get("reason"):
             prefix = "warning: " if nd.get("recognized") else ""
             line += "  (%s%s)" % (prefix, clean(nd["reason"], 60))
@@ -1078,7 +1080,7 @@ def _selection_meta(nd):
         "schema": 1,
         "id": nd.get("id", ""),
         "n": nd.get("n", 0),
-        "kind": "pool" if (nd.get("kind") == "pool" or nd.get("scheme") == "json") else "link",
+        "kind": "pool" if _is_pool(nd) else "link",
         "scheme": scheme,
         "label": nd.get("label", ""),
         "server": nd.get("server", ""),
@@ -1113,7 +1115,7 @@ def _atomic_write_text(path, text):
                 os.unlink(temporary)
             except OSError:
                 pass
-        die("could not write selection output: %s" % e)
+        die("could not write %s: %s" % (os.path.basename(path), e))
 
 
 def _write_selection_meta(nd, path):
@@ -1153,7 +1155,7 @@ def cmd_extract(args):
     nd = next((node for node in cat.get("nodes", []) if node.get(key) == value), None)
     if nd is None:
         die("no such node in the subscription")
-    kind = "pool" if (nd.get("kind") == "pool" or nd.get("scheme") == "json") else "link"
+    kind = "pool" if _is_pool(nd) else "link"
     sys.stdout.write("%s\t%s\t%s\t%s\n" % (
         nd.get("id", ""), "1" if nd.get("recognized") else "0",
         clean(nd.get("reason", ""), 60), kind))
@@ -1168,21 +1170,12 @@ def cmd_extract(args):
         die("could not write selection output: %s" % e)
 
 
-def cmd_match(args):
-    """Find one safe refresh replacement for a persisted selection.
+def match_node(cat, old):
+    """The catalog node a stored selection now refers to, as (node, score), or None.
 
     Exact content identity always wins. Otherwise require a unique strong match;
-    ambiguity leaves the active tunnel unchanged instead of switching nodes.
+    ambiguity returns None so the caller leaves the tunnel unchanged.
     """
-    cat = _load(args.file)
-    try:
-        with open(args.selection_file, "r", encoding="utf-8") as fh:
-            old = json.load(fh)
-    except Exception as e:
-        die("could not read selection metadata: %s" % e)
-    if not isinstance(old, dict):
-        die("selection metadata is malformed")
-    old = _migrate_selection_scheme(old, getattr(args, "active_link_file", ""))
     best_score = -1
     best_node = None
     best_count = 0
@@ -1190,10 +1183,7 @@ def cmd_match(args):
         if not nd.get("recognized"):
             continue
         if nd.get("id") == old.get("id"):
-            if args.meta_file:
-                _write_selection_meta(nd, args.meta_file)
-            sys.stdout.write("%s\t%s\t100\n" % (nd["n"], nd["id"]))
-            return
+            return nd, 100
         meta = _selection_meta(nd)
         if meta["kind"] != old.get("kind") or meta["scheme"] != old.get("scheme"):
             continue
@@ -1209,22 +1199,83 @@ def cmd_match(args):
         elif score == best_score:
             best_count += 1
     if best_score < 70 or best_count != 1:
+        return None
+    return best_node, best_score
+
+
+def cmd_match(args):
+    """Find one safe refresh replacement for a persisted selection."""
+    cat = _load(args.file)
+    try:
+        with open(args.selection_file, "r", encoding="utf-8") as fh:
+            old = json.load(fh)
+    except Exception as e:
+        die("could not read selection metadata: %s" % e)
+    if not isinstance(old, dict):
+        die("selection metadata is malformed")
+    old = _migrate_selection_scheme(old, getattr(args, "active_link_file", ""))
+    found = match_node(cat, old)
+    if found is None:
         sys.exit(1)
-    nd = best_node
+    nd, score = found
     if args.meta_file:
         _write_selection_meta(nd, args.meta_file)
-    sys.stdout.write("%s\t%s\t%s\n" % (nd["n"], nd["id"], best_score))
+    sys.stdout.write("%s\t%s\t%s\n" % (nd["n"], nd["id"], score))
+
+
+def _read_small(path):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return fh.read(512).strip()
+    except (OSError, UnicodeError):
+        return ""
+
+
+def sub_name(subs_dir, sub, width=LABEL_MAX):
+    """A subscription's display name (sanitized), from <subs_dir>/<sub>/name."""
+    return clean(_read_small(os.path.join(subs_dir, str(sub), "name")), width) or "sub %s" % sub
+
+
+def when(epoch):
+    """HH:MM today, else 'DD Mon HH:MM' (local time)."""
+    import time
+    moment = time.localtime(epoch)
+    return time.strftime("%H:%M" if moment[:3] == time.localtime()[:3] else "%d %b %H:%M", moment)
+
+
+def cmd_subs(args):
+    """One line per subscription folder: id<TAB>display line (sanitized)."""
+    try:
+        names = os.listdir(args.dir)
+    except OSError:
+        return
+    ids = sorted(int(d) for d in names if d.isdigit() and 1 <= int(d) <= 999
+                 and os.path.isfile(os.path.join(args.dir, d, "url.txt")))
+    for sid in ids:
+        name = sub_name(args.dir, sid)
+        try:
+            nodes = len(_load(os.path.join(args.dir, str(sid), "catalog.json"))["nodes"])
+            count = "%d node%s" % (nodes, "" if nodes == 1 else "s")
+        except SystemExit:
+            count = "not fetched"
+        status = _read_small(os.path.join(args.dir, str(sid), "status")).split(" ", 2)
+        state = ""
+        if len(status) > 1 and status[1].isdigit():
+            if status[0] == "ok":
+                state = "refreshed %s" % when(int(status[1]))
+            elif status[0] == "fail":
+                state = "refresh failed %s (%s)" % (
+                    when(int(status[1])), clean(status[2] if len(status) > 2 else "", 40))
+        sys.stdout.write("%d\t%3d. %s %-11s %s\n" % (
+            sid, sid, pad(name, LABEL_MAX), count, state))
 
 
 def main():
-    _utf8_stdout()
     ap = argparse.ArgumentParser(description="proxy-unifi subscription helper")
     sub = ap.add_subparsers(dest="cmd")
 
     f = sub.add_parser("fetch")
-    f.add_argument("--url", default="")
     f.add_argument("--url-file", default="")
-    f.add_argument("--hwid", default="")
     f.add_argument("--hwid-file", default="")
     # Happ/Remnawave-style providers return JSON catalogs only to compatible
     # app User-Agents; callers may still override this for other providers.
@@ -1235,6 +1286,8 @@ def main():
     r = sub.add_parser("render")
     r.add_argument("--file", required=True)
     r.add_argument("--selected", default="")   # id of the active node -> "[*]"
+    r.add_argument("--pool", default="")       # fallback.json: show pool priorities
+    r.add_argument("--sub", default="")        # ... of this subscription's entries
     r.set_defaults(fn=cmd_render)
 
     extract = sub.add_parser("extract")
@@ -1251,6 +1304,10 @@ def main():
     mt.add_argument("--meta-file", default="")
     mt.add_argument("--active-link-file", default="")
     mt.set_defaults(fn=cmd_match)
+
+    sb = sub.add_parser("subs")
+    sb.add_argument("--dir", required=True)
+    sb.set_defaults(fn=cmd_subs)
 
     dispatch_subcommand(ap)
 

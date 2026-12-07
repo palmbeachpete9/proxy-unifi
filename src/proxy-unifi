@@ -1,8 +1,8 @@
 #!/bin/sh
-# proxy-unifi - GUI-less Xray-core proxy client (VLESS/Trojan/Shadowsocks) for UniFi Cloud Gateways.
+# proxy-unifi - GUI-less proxy/VPN client (Xray, sing-box, AmneziaWG) for UniFi Cloud Gateways.
 #
-# It runs an Xray WireGuard inbound that the gateway's *native* WireGuard VPN
-# Client connects to over loopback, and forwards everything out a proxy server.
+# The gateway's *native* WireGuard VPN Client connects over loopback to a core
+# that forwards everything through a proxy server or an AmneziaWG peer.
 # Because the tunnel is a real, controller-managed WireGuard VPN Client, it shows
 # up in the UniFi UI (VPN -> VPN Client) and in Policy Engine -> Policy Table.
 #
@@ -35,12 +35,13 @@ MKSB="$BIN_DIR/mksingbox.py"
 MKSUB="$BIN_DIR/mksub.py"
 MKAWG="$BIN_DIR/mkawg.py"
 SAFEEXEC="$BIN_DIR/safeexec.py"
-SUB_DIR="$ETC_DIR/subscription"
-SUB_URL_FILE="$SUB_DIR/url.txt"             # subscription URL (mode 600)
-SUB_CATALOG="$SUB_DIR/catalog.json"         # cached parsed nodes
+SUB_DIR="$ETC_DIR/subscription"             # one folder per subscription: 1/, 2/, ...
 SUB_HWID_FILE="$SUB_DIR/hwid"               # stable per-install device id
 SUB_SELECTED="$SUB_DIR/selected"            # id of the node currently activated
-SUB_SELECTED_META="$SUB_DIR/selected.json"  # stable selection metadata for refresh matching
+SUB_SELECTED_META="$SUB_DIR/selected.json"  # selection metadata (+ "sub") for refresh matching
+SUB_MAX=20
+MKFALLBACK="$BIN_DIR/mkfallback.py"
+FB_POOL="$ETC_DIR/fallback.json"            # the fallback pool (mkfallback.py)
 AWG_DIR="$ETC_DIR/awg"
 AWG_PROFILES_DIR="$AWG_DIR/profiles"
 AWG_SELECTED="$AWG_DIR/selected"            # UUID of the active AWG profile
@@ -48,13 +49,16 @@ AWG_DRAFT_DIR="$ROOT/.awg-drafts"            # root-only editor scratch space
 SERVICE_NAME="proxy-unifi"
 SERVICE_USER="proxy-unifi"
 SERVICE_GROUP="proxy-unifi"
-# (no RUN_DIR: xray runs under systemd, no pidfile needed)
 SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 REFRESH_SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}-refresh.service"
 REFRESH_TIMER_FILE="/etc/systemd/system/${SERVICE_NAME}-refresh.timer"
 GUARD_SERVICE_NAME="${SERVICE_NAME}-guard"
 GUARD_SERVICE_FILE="/etc/systemd/system/${GUARD_SERVICE_NAME}.service"
 GUARD_TIMER_FILE="/etc/systemd/system/${GUARD_SERVICE_NAME}.timer"
+FB_SERVICE_NAME="${SERVICE_NAME}-fallback"
+FB_SERVICE_FILE="/etc/systemd/system/${FB_SERVICE_NAME}.service"
+FB_TIMER_FILE="/etc/systemd/system/${FB_SERVICE_NAME}.timer"
+FB_LAST="$ROOT/fallback.last"               # the last switch (written only when one happens)
 ONBOOT_DST="/data/on_boot.d/15-proxy-unifi.sh"
 LOCK_DIR="$ROOT/.lock"
 PROJECT_REPO="palmbeachpete9/proxy-unifi"
@@ -81,24 +85,66 @@ AWG_CORE_TAG="awg-core-v${AWG_CORE_VERSION}"
 # fall below the first patched release. Its archive hashes are pinned here so a
 # release asset cannot be silently replaced together with its online checksum.
 XRAY_MIN_SAFE_TAG="v26.7.11"
+# Soft Go heap ceiling below the unit's MemoryMax=512M: near it the runtime
+# collects harder instead of being OOM-killed. Shared with the bench probe core.
+CORE_GOMEMLIMIT="384MiB"
+# Kernel WireGuard ingress (see "Kernel WireGuard ingress" below).
+INGRESS_RUN="/run/proxy-unifi"                  # root-owned tmpfs state, gone after a reboot
+INGRESS_OVERLAY="$INGRESS_RUN/ingress.json"     # Xray: inbound overlay; sing-box: its whole config
+INGRESS_ACTIVE="$INGRESS_RUN/kernel-ingress"    # present while the kernel path is up
+INGRESS_ERROR="$INGRESS_RUN/kernel-ingress.error"
+FB_STATE="$INGRESS_RUN/fallback.state"         # the watchdog's counters, in RAM
+INGRESS_FAILS="$INGRESS_RUN/kernel-ingress.failures"  # core exits on the kernel path
+INGRESS_NS="proxy-unifi"
+INGRESS_WG="pu-wg"
+INGRESS_VETH="pu-veth0"                         # root-namespace end of the veth pair
+INGRESS_VETH_NS="pu-veth1"
+INGRESS_HOST_IP="169.254.77.1"
+INGRESS_NS_IP="169.254.77.2"
+INGRESS_PORT="41820"                            # the core's transparent listener on INGRESS_HOST_IP
+INGRESS_TABLE="7707"
+INGRESS_PREF="10"
+INGRESS_TP_CHAIN="PROXY_UNIFI_TP"
+INGRESS_IN_CHAIN="PROXY_UNIFI_IN"
+INGRESS_MARK="0x4000/0x4000"                    # set by TPROXY; UniFi's marks use the upper 16 bits
+INGRESS_LR="pu-lr0"                             # LAN route veth, root end (LAN_ROUTE=on)
+INGRESS_LR_NS="pu-lr1"
+INGRESS_LR_HOST_IP="169.254.77.5"
+INGRESS_LR_NS_IP="169.254.77.6"
+INGRESS_LR_SRC="169.254.77.10"                  # LAN route traffic's source towards the core
+INGRESS_MTU="1500"                              # the veth pairs; the tunnel's MTU is set per route
+INGRESS_RT_METRIC="1"                           # wins over UniFi's own route in its client table
+HOST_MOUNT_NS="/proc/1/ns/mnt"                  # the mount namespace named netns live in
 
-# defaults (overridable via settings.env)
-WG_LISTEN="127.0.0.1"
-WG_PORT="51821"
-WG_MTU="1340"
-WG_KEEPALIVE="25"
-XRAY_ADDR="10.7.0.1/32"
-UNIFI_ADDR="10.7.0.2/32"
-INNER_DNS="8.8.8.8"
-LOGLEVEL="warning"
-PING_MODE="get"
-PING_URL="https://www.gstatic.com/generate_204"
-PING_TIMEOUT="5"
-SUB_REFRESH_HOURS="6"
 SUB_USER_AGENT_DEFAULT="Happ/2.0"
 SUB_USER_AGENT_LEGACY_DEFAULT="proxy-unifi/1.1"
-SUB_USER_AGENT="$SUB_USER_AGENT_DEFAULT"
-AUTO_UPDATE="off"                           # daily proxy-unifi and core updates (see auto_update)
+# Reset only persisted settings. Request arguments and per-operation flags must
+# survive a reload after waiting for the mutation lock.
+settings_defaults() {
+    WG_LISTEN="127.0.0.1"
+    WG_PORT="51821"
+    WG_MTU="1340"
+    WG_KEEPALIVE="25"
+    INGRESS="userspace"           # kernel | userspace (see "Kernel WireGuard ingress"; experimental's default is kernel)
+    LAN_ROUTE="off"               # route Policy Table traffic without encrypting it (experimental's default is on)
+    XRAY_ADDR="10.7.0.1/32"
+    UNIFI_ADDR="10.7.0.2/32"
+    INNER_DNS="8.8.8.8"
+    LOGLEVEL="warning"
+    PING_MODE="get"
+    PING_URL="https://www.gstatic.com/generate_204"
+    PING_TIMEOUT="5"
+    SUB_REFRESH_HOURS="6"
+    FALLBACK="off"
+    FB_INTERVAL="20"              # seconds between watchdog runs
+    FB_DOWN="3"                   # failed checks before a node is offline
+    FB_UP="5"                     # good checks before a node is back online
+    FB_TIMEOUT="5"                # seconds per check
+    FB_RETURN="on"
+    AUTO_UPDATE="off"             # daily proxy-unifi and core updates (see auto_update)
+    SUB_USER_AGENT="$SUB_USER_AGENT_DEFAULT"
+}
+settings_defaults
 TAB="$(printf '\t')"
 
 # --------------------------------------------------------------------------
@@ -117,6 +163,7 @@ need_root() {
 }
 
 _uint() { case "$1" in ""|*[!0-9]*) return 1;; *) return 0;; esac; }
+_in_range() { _uint "$1" && [ "$1" -ge "$2" ] && [ "$1" -le "$3" ]; }   # <value> <min> <max>
 
 load_settings() {
     [ -f "$SETTINGS" ] || return 0
@@ -125,23 +172,26 @@ load_settings() {
         case "$_value" in \"*\") _value="${_value#\"}"; _value="${_value%\"}" ;; esac
         case "$_key" in
             WG_LISTEN) case "$_value" in ""|*[!0-9A-Fa-f:.]*) : ;; *) WG_LISTEN="$_value" ;; esac ;;
-            WG_PORT)
-                if _uint "$_value" && [ "$_value" -ge 1 ] && [ "$_value" -le 65535 ]; then WG_PORT="$_value"; fi ;;
-            WG_MTU)
-                if _uint "$_value" && [ "$_value" -ge 576 ] && [ "$_value" -le 9000 ]; then WG_MTU="$_value"; fi ;;
-            WG_KEEPALIVE)
-                if _uint "$_value" && [ "$_value" -le 65535 ]; then WG_KEEPALIVE="$_value"; fi ;;
+            WG_PORT) if _in_range "$_value" 1 65535; then WG_PORT="$_value"; fi ;;
+            WG_MTU) if _in_range "$_value" 576 9000; then WG_MTU="$_value"; fi ;;
+            WG_KEEPALIVE) if _in_range "$_value" 0 65535; then WG_KEEPALIVE="$_value"; fi ;;
+            INGRESS) case "$_value" in kernel|userspace) INGRESS="$_value" ;; esac ;;
+            LAN_ROUTE) case "$_value" in on|off) LAN_ROUTE="$_value" ;; esac ;;
             XRAY_ADDR) case "$_value" in ""|*[!0-9A-Fa-f:.,/]*) : ;; *) XRAY_ADDR="$_value" ;; esac ;;
             UNIFI_ADDR) case "$_value" in ""|*[!0-9A-Fa-f:.,/]*) : ;; *) UNIFI_ADDR="$_value" ;; esac ;;
             INNER_DNS) case "$_value" in *[!0-9A-Fa-f:.,]*) : ;; *) INNER_DNS="$_value" ;; esac ;;
             LOGLEVEL) case "$_value" in debug|info|warning|error|none) LOGLEVEL="$_value" ;; esac ;;
-            AUTO_UPDATE) case "$_value" in on|off) AUTO_UPDATE="$_value" ;; esac ;;
             PING_MODE) case "$_value" in get|head|tcp|icmp) PING_MODE="$_value" ;; esac ;;
             PING_URL) case "$_value" in https://*) PING_URL="$_value" ;; esac ;;
-            PING_TIMEOUT)
-                if _uint "$_value" && [ "$_value" -ge 1 ] && [ "$_value" -le 60 ]; then PING_TIMEOUT="$_value"; fi ;;
-            SUB_REFRESH_HOURS)
-                if _uint "$_value" && [ "$_value" -ge 1 ] && [ "$_value" -le 8760 ]; then SUB_REFRESH_HOURS="$_value"; fi ;;
+            PING_TIMEOUT) if _in_range "$_value" 1 60; then PING_TIMEOUT="$_value"; fi ;;
+            SUB_REFRESH_HOURS) if _in_range "$_value" 1 8760; then SUB_REFRESH_HOURS="$_value"; fi ;;
+            FALLBACK) case "$_value" in on|off) FALLBACK="$_value" ;; esac ;;
+            FB_INTERVAL) if _in_range "$_value" 5 600; then FB_INTERVAL="$_value"; fi ;;
+            FB_DOWN) if _in_range "$_value" 1 20; then FB_DOWN="$_value"; fi ;;
+            FB_UP) if _in_range "$_value" 1 50; then FB_UP="$_value"; fi ;;
+            FB_TIMEOUT) if _in_range "$_value" 2 30; then FB_TIMEOUT="$_value"; fi ;;
+            FB_RETURN) case "$_value" in on|off) FB_RETURN="$_value" ;; esac ;;
+            AUTO_UPDATE) case "$_value" in on|off) AUTO_UPDATE="$_value" ;; esac ;;
             SUB_USER_AGENT)
                 case "$_value" in
                     "$SUB_USER_AGENT_LEGACY_DEFAULT")
@@ -205,6 +255,8 @@ WG_LISTEN="$WG_LISTEN"
 WG_PORT="$WG_PORT"
 WG_MTU="$WG_MTU"
 WG_KEEPALIVE="$WG_KEEPALIVE"
+INGRESS="$INGRESS"
+LAN_ROUTE="$LAN_ROUTE"
 XRAY_ADDR="$XRAY_ADDR"
 UNIFI_ADDR="$UNIFI_ADDR"
 INNER_DNS="$INNER_DNS"
@@ -214,6 +266,12 @@ PING_URL="$PING_URL"
 PING_TIMEOUT="$PING_TIMEOUT"
 SUB_REFRESH_HOURS="$SUB_REFRESH_HOURS"
 SUB_USER_AGENT="$SUB_USER_AGENT"
+FALLBACK="$FALLBACK"
+FB_INTERVAL="$FB_INTERVAL"
+FB_DOWN="$FB_DOWN"
+FB_UP="$FB_UP"
+FB_TIMEOUT="$FB_TIMEOUT"
+FB_RETURN="$FB_RETURN"
 AUTO_UPDATE="$AUTO_UPDATE"
 EOF
 }
@@ -228,12 +286,7 @@ core_version() {
     }
 }
 
-wg_endpoint() {
-    case "$WG_LISTEN" in
-        *:*) printf '[%s]:%s' "$WG_LISTEN" "$WG_PORT" ;;
-        *)   printf '%s:%s' "$WG_LISTEN" "$WG_PORT" ;;
-    esac
-}
+wg_endpoint() { format_endpoint "$WG_LISTEN" "$WG_PORT"; }
 
 format_endpoint() {
     case "$1" in
@@ -276,13 +329,30 @@ py() {
     # Force UTF-8 I/O regardless of the gateway's locale (UniFi OS often runs
     # with LANG unset / C locale). Without this, printing multi-byte text -- e.g.
     # Cyrillic / CJK subscription labels -- can get mangled.
-    PYTHONUTF8=1 PYTHONIOENCODING=utf-8 _py_run "$@"
+    _pr="$(py_bin)" || fatal "python3 is required but was not found on this gateway."
+    PYTHONUTF8=1 PYTHONIOENCODING=utf-8 "$_pr" "$@"
 }
-_py_run() {
-    if have python3; then python3 "$@";
-    elif have python; then python "$@";
-    else fatal "python3 is required but was not found on this gateway.";
+# The interpreter py runs, for callers that must exec it directly.
+py_bin() {
+    if have python3; then echo python3
+    elif have python; then echo python
+    else return 1
     fi
+}
+
+cpu_count() {
+    _cc="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)"
+    if _uint "$_cc" && [ "$_cc" -ge 1 ]; then echo "$_cc"; else echo 1; fi
+}
+
+# Go threads for the core: every CPU but one, which stays free for the kernel's
+# WireGuard/NAT work and UniFi's services, and never fewer than two where the
+# gateway has them. Measured on the WireGuard-to-gRPC path, 3 of 4 matched 2 of
+# 4 when idle CPUs remained and beat it by 20% under CPU contention, while 4 of
+# 4 lost in both cases (the runtime schedules onto threads the kernel stalls).
+core_gomaxprocs() {
+    _cg="$(cpu_count)"
+    if [ "$_cg" -le 2 ]; then echo "$_cg"; else echo $((_cg - 1)); fi
 }
 
 RUN_DIR=""
@@ -442,7 +512,7 @@ restore_runtime_state() {
             systemctl stop "$SERVICE_NAME" 2>/dev/null || true
         fi
     fi
-    if [ -s "$SUB_URL_FILE" ]; then
+    if sub_any; then
         ( load_settings; write_refresh_timer ) 2>/dev/null || true
     fi
     if [ -f "$_state/timer-enabled" ]; then
@@ -454,6 +524,12 @@ restore_runtime_state() {
         systemctl start "${SERVICE_NAME}-refresh.timer" >/dev/null 2>&1 || true
     else
         systemctl stop "${SERVICE_NAME}-refresh.timer" >/dev/null 2>&1 || true
+    fi
+    if [ -f "$_state/fb-timer-enabled" ]; then
+        ( load_settings; write_fallback_timer ) 2>/dev/null || true
+        systemctl enable --now "$FB_SERVICE_NAME.timer" >/dev/null 2>&1 || true
+    else
+        systemctl disable --now "$FB_SERVICE_NAME.timer" >/dev/null 2>&1 || true
     fi
     fw_reconcile || true
 }
@@ -492,6 +568,7 @@ txn_begin() {
     if systemctl is-enabled --quiet "${SERVICE_NAME}-refresh.timer" 2>/dev/null; then
         : > "$TXN_DIR/timer-enabled"
     fi
+    if systemctl is-enabled --quiet "$FB_SERVICE_NAME.timer" 2>/dev/null; then : > "$TXN_DIR/fb-timer-enabled"; fi
     : > "$TXN_DIR/runtime-state"
     fsync_tree "$TXN_DIR" || fatal "could not persist state transaction snapshot"
     printf '%s\n' "$TXN_DIR" | atomic_write "$TXN_MARKER" 600 \
@@ -548,19 +625,41 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
-# dash does not inherit EXIT traps into (...) subshells: each menu action and
-# each locked call installs the cleanup contract again.
+# dash does not inherit traps into (...) subshells: each menu action installs
+# the cleanup contract again as its first step, so a hang-up (SSH closed) or
+# Ctrl-C at any prompt or in the editor still removes its private files.
 cleanup_traps() {
     trap 'on_exit $?' EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
     trap 'exit 129' HUP
 }
-# Scratch a crash or power loss left behind: private run dirs and editor drafts.
+
+# Private scratch (menu copies of links and lists, AmneziaWG editor drafts) that
+# a crash or power loss left behind. Nothing legitimate stays this old.
 scratch_sweep() {
     find "$ROOT" -maxdepth 1 -name '.run.*' -mmin +720 -exec rm -rf {} + 2>/dev/null || true
     [ ! -d "$AWG_DRAFT_DIR" ] || find "$AWG_DRAFT_DIR" -type f -mmin +720 -exec rm -f {} + 2>/dev/null || true
 }
+
+# What a menu showed before its question: "<id> <URL fingerprint>" of the
+# subscription chosen, the pool file's fingerprint. Set only by the menu.
+SHOWN_SUB=""
+SHOWN_POOL=""
+sub_fp() {   # <subscription id>
+    if [ -f "$SUB_DIR/$1/url.txt" ]; then printf '%s %s\n' "$1" "$(sha256_of "$SUB_DIR/$1/url.txt")"
+    else printf '%s gone\n' "$1"; fi
+}
+pool_fp() { if [ -f "$FB_POOL" ]; then sha256_of "$FB_POOL"; else echo none; fi; }
+# An answer applies only to what was shown: another session may have removed,
+# replaced or reordered it while the menu waited.
+menu_still_shown() {
+    [ -z "${SHOWN_SUB:-}" ] || [ "$(sub_fp "${SHOWN_SUB%% *}")" = "$SHOWN_SUB" ] \
+        || fatal "subscription ${SHOWN_SUB%% *} changed while you were choosing; nothing was changed"
+    [ -z "${SHOWN_POOL:-}" ] || [ "$(pool_fp)" = "$SHOWN_POOL" ] \
+        || fatal "the fallback pool changed while you were choosing; nothing was changed"
+}
+
 locked_call() {
     # Interactive prompts happen before this wrapper is entered. This prevents
     # an idle terminal from blocking the scheduled subscription refresh timer.
@@ -568,6 +667,11 @@ locked_call() {
     set -e
     acquire_lock
     recover_transaction
+    menu_still_shown
+    # Prompts run unlocked. Another process may have committed settings while
+    # this menu was waiting, so apply the requested delta to the current state.
+    settings_defaults
+    load_settings
     "$@"
     _locked_rc=$?
     if [ -n "$TXN_DIR" ]; then
@@ -686,6 +790,10 @@ engine_for_link_file() {
     echo ""
 }
 
+# The active core's name for messages.
+engine_label() {
+    case "$(current_engine)" in singbox) echo sing-box ;; awg) echo "AmneziaWG core" ;; *) echo Xray ;; esac
+}
 current_engine() {
     # Trust the engine marker only if it is one of the known values; otherwise
     # infer from on-disk state (an empty/corrupt marker must not default to the
@@ -841,48 +949,58 @@ with tarfile.open(src,"r:gz") as archive:
 PYEOF
 }
 
-cmd_install_singbox() {
+# Swap a verified, staged core binary in for <live>, back to the previous one
+# if the new binary does not run.
+_swap_core() {   # <staged> <live>
+    _sc="$(basename "$2")"
+    if [ -x "$2" ]; then
+        { cp -p "$2" "$2.bak.new" && mv -f "$2.bak.new" "$2.bak"; } || { err "could not back up $_sc"; return 1; }
+    fi
+    { install -m 0755 "$1" "$2.new" && mv -f "$2.new" "$2"; } || { rm -f "$2.new"; err "could not install $_sc"; return 1; }
+    if ! "$2" version >/dev/null 2>&1; then
+        if [ -f "$2.bak" ]; then mv -f "$2.bak" "$2"; else rm -f "$2"; fi
+        err "the new $_sc did not run; the previous version is kept"
+        return 1
+    fi
+    rm -f "$2.bak"
+}
+
+# Download, verify and stage a core archive, check the active config with the
+# new binary when its engine runs, then swap it in.
+_install_core() {   # <label> <live binary> <archive URL> <sha256> <version text> <engine>
     mkdir -p "$BIN_DIR"
-    _sa="$(sb_arch)"
-    _tag="$SINGBOX_TAG"
-    _ver="${_tag#v}"
-    _asset="sing-box-${_ver}-linux-${_sa}.tar.gz"
-    _url="$SINGBOX_RELEASES/download/${_tag}/${_asset}"
     ensure_run_dir
-    _tmp="$RUN_DIR/singbox"; mkdir -p "$_tmp"
-    info "downloading sing-box ${_tag} (${_sa}) ..."
-    download_to "$_url" "$_tmp/sb.tgz" 262144000 || { rm -rf "$_tmp"; err "sing-box download failed"; return 1; }
-    _want="$(github_asset_digest SagerNet/sing-box "$_tag" "$_asset" 2>/dev/null)" \
-        || { rm -rf "$_tmp"; err "could not obtain sing-box's GitHub asset digest"; return 1; }
-    verify_sha256 "$_tmp/sb.tgz" "$_want" \
-        || { rm -rf "$_tmp"; err "sing-box checksum verification failed"; return 1; }
-    safe_untar "$_tmp/sb.tgz" "$_tmp" || { rm -rf "$_tmp"; err "could not safely extract sing-box"; return 1; }
-    _b="$(find "$_tmp" -name sing-box -type f -print -quit)"
-    [ -n "$_b" ] || { rm -rf "$_tmp"; err "sing-box binary not found in archive"; return 1; }
-    chmod 0755 "$_b"
-    # verify the staged binary runs
-    "$_b" version >/dev/null 2>&1 || { rm -rf "$_tmp"; err "downloaded sing-box binary did not run"; return 1; }
-    # D15: if sing-box is the active engine and we have a config, validate it
-    # against the NEW binary before switching; keep a backup for rollback.
-    if [ -x "$SBIN" ] && [ "$(current_engine)" = "singbox" ] && [ -f "$CONFIG" ]; then
-        prepare_service_permissions
-        chown root:"$SERVICE_GROUP" "$RUN_DIR" "$_tmp" 2>/dev/null || true
-        chmod 750 "$RUN_DIR" "$_tmp" 2>/dev/null || true
-        validate_as_service "$_b" check -c "$CONFIG" >/dev/null 2>&1 \
-            || { rm -rf "$_tmp"; err "the new sing-box rejects your current config; keeping the old version"; return 1; }
+    _ic="$RUN_DIR/core"; rm -rf "$_ic"; mkdir -p "$_ic"
+    _ic_why=""
+    if ! download_to "$3" "$_ic/core.tgz" 262144000; then _ic_why="$1 download failed"
+    elif ! verify_sha256 "$_ic/core.tgz" "$4"; then _ic_why="$1 checksum verification failed"
+    elif ! safe_untar "$_ic/core.tgz" "$_ic"; then _ic_why="could not safely extract $1"
+    elif ! _ic_bin="$(find "$_ic" -name "$(basename "$2")" -type f -print -quit)" || [ -z "$_ic_bin" ]; then
+        _ic_why="$1 binary not found in the archive"
+    elif ! chmod 0755 "$_ic_bin" || ! "$_ic_bin" version 2>/dev/null | grep -q "$5"; then
+        _ic_why="the downloaded $1 does not run or has an unexpected version"
+    elif [ -x "$2" ] && [ "$(current_engine)" = "$6" ] && [ -f "$CONFIG" ] && ! {
+            prepare_service_permissions
+            chown root:"$SERVICE_GROUP" "$RUN_DIR" "$_ic" 2>/dev/null; chmod 750 "$RUN_DIR" "$_ic" 2>/dev/null
+            validate_as_service "$_ic_bin" check -c "$CONFIG" >/dev/null 2>&1; }; then
+        _ic_why="the new $1 rejects the active config; keeping the old version"
+    elif _swap_core "$_ic_bin" "$2"; then
+        rm -rf "$_ic"
+        c_grn "$1 installed: $(core_version "$2")"
+        return 0
     fi
-    if [ -x "$SBIN" ]; then
-        cp -p "$SBIN" "$SBIN.bak.new" || { rm -rf "$_tmp"; err "could not back up sing-box"; return 1; }
-        mv -f "$SBIN.bak.new" "$SBIN.bak"
-    fi
-    install -m 0755 "$_b" "$SBIN.new" || { rm -rf "$_tmp"; rm -f "$SBIN.new"; err "could not install sing-box binary"; return 1; }
-    mv -f "$SBIN.new" "$SBIN" || { rm -rf "$_tmp"; err "could not activate sing-box binary"; return 1; }
-    if ! "$SBIN" version >/dev/null 2>&1; then
-        [ -f "$SBIN.bak" ] && mv -f "$SBIN.bak" "$SBIN"
-        rm -rf "$_tmp"; err "new sing-box failed to run; rolled back to the previous version"; return 1
-    fi
-    rm -rf "$_tmp"
-    c_grn "sing-box installed: $(core_version "$SBIN")"
+    rm -rf "$_ic"
+    [ -z "$_ic_why" ] || err "$_ic_why"
+    return 1
+}
+
+cmd_install_singbox() {
+    _sa="$(sb_arch)"; _asset="sing-box-${SINGBOX_TAG#v}-linux-${_sa}.tar.gz"
+    info "downloading sing-box ${SINGBOX_TAG} (${_sa}) ..."
+    _want="$(github_asset_digest SagerNet/sing-box "$SINGBOX_TAG" "$_asset" 2>/dev/null)" \
+        || { err "could not obtain sing-box's GitHub asset digest"; return 1; }
+    _install_core sing-box "$SBIN" "$SINGBOX_RELEASES/download/$SINGBOX_TAG/$_asset" "$_want" \
+        "version ${SINGBOX_TAG#v}" singbox
 }
 
 ensure_singbox() {
@@ -890,49 +1008,15 @@ ensure_singbox() {
     [ -x "$SBIN" ] || fatal "sing-box is required for this link but could not be installed"
 }
 
+# The AmneziaWG-enabled core is a separately pinned build: upstream publishes
+# no Linux binaries for its AWG endpoint branch.
 cmd_install_awg() {
-    mkdir -p "$BIN_DIR"
     _aa="$(sb_arch)"
-    _asset="proxy-unifi-amnezia-box-${AWG_CORE_VERSION}-linux-${_aa}.tar.gz"
-    _url="$AWG_CORE_RELEASES/download/${AWG_CORE_TAG}/${_asset}"
-    ensure_run_dir
-    _tmp="$RUN_DIR/amnezia-box"; mkdir -p "$_tmp"
+    _want="$(awg_core_sha256 "$_aa")" || { err "no pinned AmneziaWG core digest for $_aa"; return 1; }
     info "downloading AmneziaWG core ${AWG_CORE_VERSION} (${_aa}) ..."
-    download_to "$_url" "$_tmp/core.tgz" 262144000 \
-        || { rm -rf "$_tmp"; err "AmneziaWG core download failed"; return 1; }
-    _want="$(awg_core_sha256 "$_aa")" \
-        || { rm -rf "$_tmp"; err "no pinned AmneziaWG core digest for $_aa"; return 1; }
-    verify_sha256 "$_tmp/core.tgz" "$_want" \
-        || { rm -rf "$_tmp"; err "AmneziaWG core checksum verification failed"; return 1; }
-    safe_untar "$_tmp/core.tgz" "$_tmp" \
-        || { rm -rf "$_tmp"; err "could not safely extract the AmneziaWG core"; return 1; }
-    _b="$(find "$_tmp" -name amnezia-box -type f -print -quit)"
-    [ -n "$_b" ] || { rm -rf "$_tmp"; err "AmneziaWG core binary not found in archive"; return 1; }
-    chmod 0755 "$_b"
-    "$_b" version 2>/dev/null | grep -q "version proxy-unifi-awg-${AWG_CORE_VERSION}" \
-        || { rm -rf "$_tmp"; err "downloaded AmneziaWG core has an unexpected version"; return 1; }
-    if [ -x "$ABIN" ] && [ "$(current_engine)" = "awg" ] && [ -f "$CONFIG" ]; then
-        prepare_service_permissions
-        chown root:"$SERVICE_GROUP" "$RUN_DIR" "$_tmp" 2>/dev/null || true
-        chmod 750 "$RUN_DIR" "$_tmp" 2>/dev/null || true
-        validate_as_service "$_b" check -c "$CONFIG" >/dev/null 2>&1 \
-            || { rm -rf "$_tmp"; err "the new AmneziaWG core rejects the active profile; keeping the old version"; return 1; }
-    fi
-    if [ -x "$ABIN" ]; then
-        cp -p "$ABIN" "$ABIN.bak.new" || { rm -rf "$_tmp"; err "could not back up the AmneziaWG core"; return 1; }
-        mv -f "$ABIN.bak.new" "$ABIN.bak"
-    fi
-    install -m 0755 "$_b" "$ABIN.new" \
-        || { rm -rf "$_tmp"; rm -f "$ABIN.new"; err "could not stage the AmneziaWG core"; return 1; }
-    mv -f "$ABIN.new" "$ABIN" \
-        || { rm -rf "$_tmp"; err "could not activate the AmneziaWG core"; return 1; }
-    if ! "$ABIN" version >/dev/null 2>&1; then
-        if [ -f "$ABIN.bak" ]; then mv -f "$ABIN.bak" "$ABIN"; else rm -f "$ABIN"; fi
-        rm -rf "$_tmp"; err "new AmneziaWG core failed to run; rolled back"; return 1
-    fi
-    rm -f "$ABIN.bak"
-    rm -rf "$_tmp"
-    c_grn "AmneziaWG core installed: $(core_version "$ABIN")"
+    _install_core "AmneziaWG core" "$ABIN" \
+        "$AWG_CORE_RELEASES/download/$AWG_CORE_TAG/proxy-unifi-amnezia-box-${AWG_CORE_VERSION}-linux-${_aa}.tar.gz" \
+        "$_want" "version proxy-unifi-awg-${AWG_CORE_VERSION}" awg
 }
 
 _awg_version_ok() {
@@ -1025,8 +1109,7 @@ PYEOF
     "$tmp/xray" version >/dev/null 2>&1 || fatal "downloaded xray binary did not run"
     # D15: if a config already exists, validate it against the NEW binary before
     # switching, and keep a backup of the working binary so we can roll back.
-    _had_xray=0; [ -x "$XRAY" ] && _had_xray=1
-    if [ "$_had_xray" = 1 ] && { [ -f "$CONFIG" ] || [ -f "$POOL_DIR/99-overlay.json" ]; }; then
+    if [ -x "$XRAY" ] && { [ -f "$CONFIG" ] || [ -f "$POOL_DIR/99-overlay.json" ]; }; then
         prepare_service_permissions
         chown root:"$SERVICE_GROUP" "$RUN_DIR" "$tmp" 2>/dev/null || true
         chmod 750 "$RUN_DIR" "$tmp" 2>/dev/null || true
@@ -1038,30 +1121,13 @@ PYEOF
                 || fatal "the new xray-core rejects your current config; keeping the old version"
         fi
     fi
-    if [ "$_had_xray" = 1 ]; then
-        cp -p "$XRAY" "$XRAY.bak.new" || fatal "could not back up xray-core"
-        mv -f "$XRAY.bak.new" "$XRAY.bak"
-    fi
-    install -m 0755 "$tmp/xray" "$XRAY.new" || fatal "could not stage xray binary"
-    mv -f "$XRAY.new" "$XRAY" || fatal "could not install xray binary"
-    if ! "$XRAY" version >/dev/null 2>&1; then
-        # roll back to the previous binary
-        [ -f "$XRAY.bak" ] && mv -f "$XRAY.bak" "$XRAY"
-        fatal "new xray-core failed to run; rolled back to the previous version"
-    fi
+    _swap_core "$tmp/xray" "$XRAY" || fatal "xray-core was not updated"
     # geo data ships inside the xray zip, so it refreshes on every core update.
-    if [ -f "$tmp/geoip.dat" ]; then
-        if ! install -m 0644 "$tmp/geoip.dat" "$BIN_DIR/geoip.dat.new" \
-            || ! mv -f "$BIN_DIR/geoip.dat.new" "$BIN_DIR/geoip.dat"; then
-            fatal "could not install geoip.dat"
-        fi
-    fi
-    if [ -f "$tmp/geosite.dat" ]; then
-        if ! install -m 0644 "$tmp/geosite.dat" "$BIN_DIR/geosite.dat.new" \
-            || ! mv -f "$BIN_DIR/geosite.dat.new" "$BIN_DIR/geosite.dat"; then
-            fatal "could not install geosite.dat"
-        fi
-    fi
+    for _g in geoip.dat geosite.dat; do
+        [ -f "$tmp/$_g" ] || continue
+        { install -m 0644 "$tmp/$_g" "$BIN_DIR/$_g.new" && mv -f "$BIN_DIR/$_g.new" "$BIN_DIR/$_g"; } \
+            || fatal "could not install $_g"
+    done
     rm -rf "$tmp"
     c_grn "xray-core installed: $(core_version "$XRAY")"
     # sing-box (~48 MB) is only needed for SS2022, ss+obfs/v2ray-plugin,
@@ -1076,9 +1142,7 @@ PYEOF
     else
         info "sing-box not installed (fetched automatically on the first SS2022/hysteria2/tuic/ss+obfs link)."
     fi
-    # The AmneziaWG-enabled core is likewise on-demand. It is a separately
-    # pinned build because upstream does not publish Linux binaries for its AWG
-    # endpoint branch.
+    # The AmneziaWG core is likewise on demand.
     if [ -x "$ABIN" ]; then
         if ! cmd_install_awg; then
             [ "${_STRICT_UPDATE:-0}" = 1 ] && fatal "AmneziaWG core update failed; update transaction aborted"
@@ -1106,12 +1170,15 @@ _ipv6_enabled() { grep -q . /proc/net/if_inet6 2>/dev/null; }
 
 _fw_rule() { "$1" "$2" "$FW_CHAIN" -p udp --dport "$3" ! -i lo -j DROP 2>/dev/null; }   # <ipt> <-A|-C> <port>
 
-# 0 when the guard is INPUT's first rule.
-_fw_jump_first() {
-    "$1" -S INPUT 2>/dev/null | awk -v jump="-A INPUT -j $FW_CHAIN" '
-        /^-A INPUT / { found = ($0 == jump); exit }
+# 0 when INPUT jumps to <chain> before any rule but a jump to <other>: the
+# project's two INPUT guards may precede each other, nothing else may.
+_input_first() {   # <iptables> <chain> <other>
+    "$1" -S INPUT 2>/dev/null | awk -v jump="-A INPUT -j $2" -v other="-A INPUT -j $3" '
+        $0 == jump { found = 1; exit }
+        /^-A INPUT / && $0 != other { exit }
         END { exit !found }'
 }
+_fw_jump_first() { _input_first "$1" "$FW_CHAIN" "$INGRESS_IN_CHAIN"; }
 
 # Install or repair the guard. A correct guard is left untouched (the timer
 # reconciles every 30 s while the core listens), and a repair adds the new rule
@@ -1219,23 +1286,44 @@ write_service() {
     # engine file was lost (e.g. after a partial restore) fall back to inferring it.
     # _fwpre/_fwpost wire the external-exposure guard to the service lifecycle:
     # for sing-box/amnezia-box, block the port BEFORE the binary binds
-    # (ExecStartPre) and
-    # clean up on stop; for xray (loopback-only) just clear any stale rule.
+    # (ExecStartPre) and clean up on stop. Every start first removes a kernel
+    # ingress left by a previous Xray core (which also clears a stale guard);
+    # an Xray core in kernel mode instead builds that path before it starts,
+    # loads the resulting overlay last, and may bind transparent sockets. Those
+    # include UDP reply sockets on the remote port (DNS 53, QUIC 443), which
+    # need CAP_NET_BIND_SERVICE below 1024. sing-box in kernel mode does the
+    # same, from the config copy the hook writes (see ingress_overlay).
+    _fwpre="ExecStartPre=-+$BIN_DIR/proxy-unifi _ingress-down"; _fwpost=""
+    _overlay=""; _caps=""
+    if ingress_wanted; then
+        _fwpre="ExecStartPre=+$BIN_DIR/proxy-unifi _ingress-up"
+        _fwpost="ExecStopPost=-+$BIN_DIR/proxy-unifi _ingress-down"
+        _overlay=" -config $INGRESS_OVERLAY"; _caps="CAP_NET_RAW CAP_NET_BIND_SERVICE"
+    fi
     case "$(current_engine)" in
         awg)
             _exec="$ABIN run -c $CONFIG"; _cond="$CONFIG"
-            _fwpre="ExecStartPre=+$BIN_DIR/proxy-unifi _fw-lock"
+            _fwpre="$_fwpre
+ExecStartPre=+$BIN_DIR/proxy-unifi _fw-lock"
             _fwpost="ExecStopPost=-+$BIN_DIR/proxy-unifi _fw-unlock" ;;
         singbox)
             _exec="$SBIN run -c $CONFIG"; _cond="$CONFIG"
-            _fwpre="ExecStartPre=+$BIN_DIR/proxy-unifi _fw-lock"
-            _fwpost="ExecStopPost=-+$BIN_DIR/proxy-unifi _fw-unlock" ;;
+            [ -z "$_overlay" ] || _exec="$SBIN run -c $INGRESS_OVERLAY"
+            _fwpre="$_fwpre
+ExecStartPre=+$BIN_DIR/proxy-unifi _fw-lock"
+            [ -z "$_fwpost" ] || _fwpost="$_fwpost
+"
+            _fwpost="${_fwpost}ExecStopPost=-+$BIN_DIR/proxy-unifi _fw-unlock" ;;
         xraypool)
-            _exec="$XRAY run -confdir $POOL_DIR"; _cond="$POOL_DIR/99-overlay.json"
-            _fwpre="ExecStartPre=-+$BIN_DIR/proxy-unifi _fw-unlock"; _fwpost="" ;;
+            _cond="$POOL_DIR/99-overlay.json"
+            # -confdir loads after every -config, so name the parts in order.
+            if [ -n "$_overlay" ]; then
+                _exec="$XRAY run -config $POOL_DIR/01-provider.json -config $POOL_DIR/99-overlay.json$_overlay"
+            else
+                _exec="$XRAY run -confdir $POOL_DIR"
+            fi ;;
         *)
-            _exec="$XRAY run -config $CONFIG"; _cond="$CONFIG"
-            _fwpre="ExecStartPre=-+$BIN_DIR/proxy-unifi _fw-unlock"; _fwpost="" ;;
+            _exec="$XRAY run -config $CONFIG$_overlay"; _cond="$CONFIG" ;;
     esac
     atomic_write "$SERVICE_FILE" 644 <<EOF || return 1
 [Unit]
@@ -1254,6 +1342,9 @@ $_fwpre
 ExecStart=$_exec
 $_fwpost
 Environment=XRAY_LOCATION_ASSET=$BIN_DIR
+# See core_gomaxprocs and CORE_GOMEMLIMIT.
+Environment=GOMAXPROCS=$(core_gomaxprocs)
+Environment=GOMEMLIMIT=$CORE_GOMEMLIMIT
 WorkingDirectory=$ROOT
 Restart=on-failure
 RestartSec=5
@@ -1280,12 +1371,15 @@ MemoryDenyWriteExecute=true
 # AF_NETLINK: sing-box 1.14 exits at start unless it can watch interfaces and
 # routes. Read-only here: the core has no CAP_NET_ADMIN to change them.
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
-CapabilityBoundingSet=
-AmbientCapabilities=
+CapabilityBoundingSet=$_caps
+AmbientCapabilities=$_caps
 ReadOnlyPaths=$ROOT
 TasksMax=256
 MemoryMax=512M
-CPUQuota=200%
+# The core's parallelism comes from GOMAXPROCS, not a CPU quota (a quota of
+# 200% made Go use two threads on any gateway). Its own cgroup at the default
+# weight keeps the scheduling share it had before and reports CPU usage.
+CPUAccounting=yes
 TimeoutStopSec=15
 
 [Install]
@@ -1301,7 +1395,7 @@ write_refresh_timer() {
 Description=Refresh proxy-unifi subscription catalog
 After=network-online.target
 Wants=network-online.target
-ConditionPathExists=$SUB_URL_FILE
+ConditionPathExistsGlob=$SUB_DIR/*/url.txt
 
 [Service]
 Type=oneshot
@@ -1328,7 +1422,7 @@ EOF
 }
 
 enable_refresh_timer() {
-    [ -s "$SUB_URL_FILE" ] || return 0
+    sub_any || return 0
     write_refresh_timer || return 1
     systemctl enable --now "${SERVICE_NAME}-refresh.timer" >/dev/null 2>&1
 }
@@ -1343,13 +1437,673 @@ disable_guard_timer() {
     systemctl daemon-reload >/dev/null 2>&1 || true
 }
 
+_unit_state() {
+    systemctl show -p ActiveState "$SERVICE_NAME" 2>/dev/null | sed -n 's/^ActiveState=//p'
+}
+
 fw_reconcile() {
-    if { [ "$(current_engine)" = "singbox" ] || [ "$(current_engine)" = "awg" ]; } \
-            && systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
-        fw_lock
+    _fr_state="$(_unit_state)"
+    case "$_fr_state" in
+        active)
+            if ingress_active; then
+                fw_lock || return 1
+                if ! ip link show "$INGRESS_VETH" >/dev/null 2>&1 \
+                    || ! ip -n "$INGRESS_NS" link show "$INGRESS_WG" >/dev/null 2>&1; then
+                    # Something deleted the links: a restart rebuilds them (and
+                    # counts towards the fallback, should that keep happening).
+                    _ingress_count_failure
+                    systemctl restart --no-block "$SERVICE_NAME" 2>/dev/null || true
+                    return 0
+                fi
+                _ingress_rules_ok || _ingress_rules_add || return 1
+                # UniFi rebuilds its client table when the client restarts.
+                _ingress_rt_route || true
+                if service_healthy; then rm -f "$INGRESS_FAILS"; fi
+            elif [ "$(current_engine)" = "singbox" ] || [ "$(current_engine)" = "awg" ]; then
+                fw_lock
+            else
+                fw_unlock
+            fi ;;
+        inactive|failed)
+            # Read again: a start systemd began on its own takes no CLI lock.
+            [ "$(_unit_state)" = "$_fr_state" ] || return 0
+            # A core killed without its stop hook leaves the kernel path behind.
+            ingress_active && ingress_down
+            fw_unlock ;;
+        # Starting or stopping (the unit's own hooks are at work), or unknown
+        # (systemd did not answer): change nothing.
+        *) return 0 ;;
+    esac
+}
+
+# --------------------------------------------------------------------------
+# Kernel WireGuard ingress (INGRESS=kernel, Xray and sing-box engines)
+# --------------------------------------------------------------------------
+# Xray's WireGuard inbound decrypts in userspace through gVisor, one packet per
+# system call. On a UCG-Ultra that cost ~400 us of CPU per downloaded packet and
+# held the tunnel near 35 Mbit/s while the outbound alone ran at ~350 Mbit/s.
+# Kernel mode terminates the UniFi client's WireGuard in the kernel instead and
+# hands the decrypted connections to Xray as a transparent proxy:
+#
+#   UniFi wgclt --UDP over lo--> pu-wg [netns proxy-unifi] --SNAT--> pu-veth1
+#     --> pu-veth0 [root: delivered locally, TPROXY] --> Xray 169.254.77.1:41820
+#
+# The WireGuard device is created in the root namespace, so its UDP socket stays
+# there on the endpoint the UniFi client already dials, and is then moved into
+# a private namespace whose only way out is the veth pair. Every packet arriving
+# from the veth is routed locally and TPROXY hands it to Xray's dokodemo-door
+# inbound, which takes over the WireGuard inbound's tag, so routing rules and
+# the UniFi-side configuration stay the same. Any failed step falls back to
+# Xray's own WireGuard inbound for that start. A sing-box core gets the same
+# path through its tproxy inbound in place of its WireGuard endpoint.
+
+_ingress_ipv4() {   # <address[/32]>: print the bare IPv4 address, or fail
+    _ia="${1%/32}"
+    case "$_ia" in ""|*[!0-9.]*|.*|*.|*..*) return 1 ;; esac
+    _ia_ifs="$IFS"; IFS=.
+    # shellcheck disable=SC2086 # split the dotted quad into octets
+    set -- $_ia
+    IFS="$_ia_ifs"
+    [ $# -eq 4 ] || return 1
+    for _io in "$@"; do [ "$_io" -le 255 ] || return 1; done
+    printf '%s\n' "$_ia"
+}
+
+ingress_supported() { have ip && have wg && have iptables; }
+
+# Whether the settings and the gateway allow the kernel path, and whether the
+# current core uses it (it still falls back to the core's own WireGuard if the
+# gateway refuses any step when the core starts).
+ingress_configured() {
+    [ "$INGRESS" = kernel ] && [ "$WG_LISTEN" = 127.0.0.1 ] || return 1
+    _ingress_ipv4 "$XRAY_ADDR" >/dev/null && _ingress_ipv4 "$UNIFI_ADDR" >/dev/null || return 1
+    ingress_supported
+}
+ingress_wanted() {
+    case "$(current_engine)" in xray|xraypool|singbox) ingress_configured ;; *) return 1 ;; esac
+}
+
+ingress_active() { [ -f "$INGRESS_ACTIVE" ]; }
+
+# systemd can run even a "+" hook in a mount namespace of its own when the
+# unit sets PrivateTmp= or ProtectSystem=, and nothing mounted there reaches
+# the host. The bind mount that keeps a named network namespace alive would vanish
+# when the hook exits, and the kernel would delete the namespace with its
+# links. The ingress hooks therefore re-run themselves in the host's mount
+# namespace (see the dispatch). Prints host, private, or unknown.
+_mount_ns_state() {
+    _ms_host="$(readlink "$HOST_MOUNT_NS" 2>/dev/null)" || { echo unknown; return 0; }
+    if [ "$(readlink /proc/self/ns/mnt 2>/dev/null)" = "$_ms_host" ]; then echo host
+    else echo private; fi
+}
+
+# A core that keeps failing on the kernel path must not keep the tunnel down:
+# after three failures in a row that were never seen healthy (or one failed
+# health check after a restart, see restart_service), ingress_up uses the
+# core's own WireGuard until a reboot, a start by hand, or a new configuration.
+_ingress_count_failure() {
+    _cf="$(cat "$INGRESS_FAILS" 2>/dev/null)" || _cf=0
+    _uint "$_cf" || _cf=0
+    echo $((_cf + 1)) > "$INGRESS_FAILS" 2>/dev/null || true
+}
+# ExecStopPost: systemd reports how the core ended in SERVICE_RESULT.
+ingress_note_exit() {
+    ingress_active || return 0
+    case "${SERVICE_RESULT:-success}" in success) return 0 ;; esac
+    _ingress_count_failure
+}
+ingress_retry() { rm -f "$INGRESS_FAILS"; }
+
+# ingress_overlay_for <config.json>...: print the kernel-mode overlay for the
+# configs Xray loads, in their order. It replaces the WireGuard inbound by tag,
+# and keeps a protection that comes with that inbound: since v26.7.11 Xray's
+# freedom ("direct") outbound refuses private and loopback targets for traffic
+# from WireGuard inbounds, but not from dokodemo-door. So every freedom outbound
+# is replaced by a copy that ends with the same rule (after its own final rules,
+# which Xray also checks first); otherwise tunnel clients could reach the
+# gateway's own services and other networks through direct routes.
+ingress_overlay_for() {
+    py - "$INGRESS_HOST_IP" "$INGRESS_PORT" "$@" <<'PYEOF'
+import copy, json, sys
+# Xray's own list (common/geodata: GetPrivateIPMatcher).
+PRIVATE = ["0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+           "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24",
+           "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24",
+           "224.0.0.0/3", "::/127", "fc00::/7", "fe80::/10", "ff00::/8"]
+
+def merge(current, extra, prepend):
+    # Xray's multi-config merge: replace the first entry with the same tag,
+    # otherwise append inbounds and prepend outbounds.
+    added = []
+    for entry in extra:
+        tags = [item.get("tag", "") for item in current]
+        if entry.get("tag", "") in tags:
+            current[tags.index(entry.get("tag", ""))] = entry
+        else:
+            added.append(entry)
+    return added + current if prepend else current + added
+
+inbounds, outbounds = [], []
+for number, path in enumerate(sys.argv[3:]):
+    with open(path, encoding="utf-8") as source:
+        config = json.load(source)
+    found_in = [i for i in config.get("inbounds") or [] if isinstance(i, dict)]
+    found_out = [o for o in config.get("outbounds") or [] if isinstance(o, dict)]
+    inbounds = merge(inbounds, found_in, False) if number else found_in
+    outbounds = merge(outbounds, found_out, True) if number else found_out
+wireguard = [i for i in inbounds if i.get("protocol") == "wireguard" and i.get("tag")]
+if len(wireguard) != 1:
+    sys.exit("expected one tagged WireGuard inbound")
+inbound = dict(
+    tag=wireguard[0]["tag"], listen=sys.argv[1], port=int(sys.argv[2]),
+    protocol="dokodemo-door",
+    settings={"network": "tcp,udp", "followRedirect": True},
+    streamSettings={"sockopt": {"tproxy": "tproxy"}})
+if "sniffing" in wireguard[0]:
+    inbound["sniffing"] = wireguard[0]["sniffing"]
+overlay = {"inbounds": [inbound]}
+untagged = [o for o in outbounds if not o.get("tag")]
+for outbound in outbounds:
+    if str(outbound.get("protocol", "")).lower() not in ("freedom", "direct"):
+        continue
+    if not outbound.get("tag") and len(untagged) != 1:
+        sys.exit("an untagged direct outbound sits among other untagged outbounds")
+    guarded = copy.deepcopy(outbound)
+    settings = guarded.setdefault("settings", {})
+    rules = settings.get("finalRules") if isinstance(settings, dict) else None
+    if not isinstance(settings, dict) or not isinstance(rules or [], list):
+        sys.exit("unexpected direct outbound settings")
+    settings["finalRules"] = (rules or []) + [{"action": "block", "ip": PRIVATE}]
+    overlay.setdefault("outbounds", []).append(guarded)
+json.dump(overlay, sys.stdout, indent=2)
+print()
+PYEOF
+}
+
+# ingress_singbox_for <config.json>: print the sing-box config for the kernel
+# path. sing-box merges extra configs by appending, so no overlay can drop the
+# WireGuard endpoint: this is the whole config with a tproxy inbound under the
+# endpoint's tag instead. Its only outbound is the proxy, so no direct route
+# needs the private-target guard Xray's overlay adds.
+ingress_singbox_for() {
+    py - "$INGRESS_HOST_IP" "$INGRESS_PORT" "$1" <<'PYEOF'
+import json, sys
+with open(sys.argv[3], encoding="utf-8") as source:
+    config = json.load(source)
+endpoints = config.get("endpoints") or []
+wireguard = [e for e in endpoints if isinstance(e, dict) and e.get("type") == "wireguard" and e.get("tag")]
+if len(wireguard) != 1 or not isinstance(config.get("inbounds") or [], list):
+    sys.exit("expected one tagged WireGuard endpoint")
+config["endpoints"] = [e for e in endpoints if e is not wireguard[0]]
+config["inbounds"] = (config.get("inbounds") or []) + [{
+    "type": "tproxy", "tag": wireguard[0]["tag"],
+    "listen": sys.argv[1], "listen_port": int(sys.argv[2])}]
+json.dump(config, sys.stdout, indent=2)
+print()
+PYEOF
+}
+
+# validate_ingress_overlay xray|singbox <config.json>...: before a profile is
+# installed, check that the core loads its kernel-mode config (only when kernel
+# mode is configured; Xray's configs in the order it loads them). A profile that
+# cannot use the kernel path still works on the core's own WireGuard, which the
+# service falls back to, so this warns instead of refusing an import or a
+# subscription refresh.
+validate_ingress_overlay() {
+    ingress_configured || return 0
+    _vo_core="$1"; shift
+    _vo="$(mktemp "$ETC_DIR/.ingress.XXXXXX")" || fatal "could not create temp file"
+    _vo_why=""
+    if [ "$_vo_core" = singbox ]; then _vo_gen=ingress_singbox_for; else _vo_gen=ingress_overlay_for; fi
+    if ! _vo_err="$("$_vo_gen" "$@" 2>&1 >"$_vo")"; then
+        _vo_why="${_vo_err:-no overlay}"
+    elif ! { chown root:"$SERVICE_GROUP" "$_vo" && chmod 640 "$_vo"; }; then
+        _vo_why="could not check the overlay"
+    elif [ "$_vo_core" = singbox ]; then
+        validate_as_service "$SBIN" check -c "$_vo" >/dev/null 2>&1 \
+            || _vo_why="sing-box rejected the kernel-mode config"
     else
-        fw_unlock
+        for _vo_cfg in "$@"; do set -- "$@" -config "$_vo_cfg"; shift; done
+        validate_as_service "$XRAY" run -test -format json "$@" -config "$_vo" >/dev/null 2>&1 \
+            || _vo_why="xray rejected the kernel-mode overlay"
     fi
+    rm -f "$_vo"
+    [ -n "$_vo_why" ] || return 0
+    c_ylw "warning: this profile cannot use kernel WireGuard ingress ($_vo_why);"
+    c_ylw "the service runs it on the core's own WireGuard instead."
+}
+
+# ingress_overlay kernel|userspace: write the overlay the core loads last. The
+# userspace overlay is empty, which keeps the WireGuard inbound. sing-box runs
+# its whole config from there instead: as imported, or for the kernel path. It
+# holds the keys, so like the imported config only the core's group reads it.
+ingress_overlay() {
+    mkdir -p "$INGRESS_RUN" && chmod 755 "$INGRESS_RUN" || return 1
+    if [ "$(current_engine)" = singbox ]; then
+        if [ "$1" = kernel ]; then
+            _io_json="$(ingress_singbox_for "$CONFIG" 2>&1)" || { _ingress_failed="$_io_json"; return 1; }
+            printf '%s\n' "$_io_json" | atomic_write "$INGRESS_OVERLAY" 640
+        else
+            atomic_write "$INGRESS_OVERLAY" 640 < "$CONFIG"
+        fi && chown root:"$SERVICE_GROUP" "$INGRESS_OVERLAY"
+        return
+    fi
+    if [ "$1" = kernel ]; then
+        if [ "$(current_engine)" = xraypool ]; then
+            _io_json="$(ingress_overlay_for "$POOL_DIR/01-provider.json" "$POOL_DIR/99-overlay.json" 2>&1)"
+        else
+            _io_json="$(ingress_overlay_for "$CONFIG" 2>&1)"
+        fi || { _ingress_failed="$_io_json"; return 1; }
+    else
+        _io_json="{}"
+    fi
+    printf '%s\n' "$_io_json" | atomic_write "$INGRESS_OVERLAY" 644
+}
+
+# Run one setup step; on failure remember which one and why.
+_ingress_step() {
+    _is_out="$("$@" 2>&1)" && return 0
+    _ingress_failed="$*: ${_is_out:-failed}"
+    return 1
+}
+
+# Create the WireGuard device in the root namespace, then move it into ours.
+_ingress_wg_link() {
+    _ingress_step ip link add "$INGRESS_WG" type wireguard || return 1
+    _ingress_step wg set "$INGRESS_WG" listen-port "$WG_PORT" \
+        private-key "$WG_DIR/wg_private.key" \
+        peer "$(cat "$WG_DIR/unifi_public.key")" allowed-ips 0.0.0.0/0,::/0 || return 1
+    _ingress_step ip link set "$INGRESS_WG" netns "$INGRESS_NS"
+}
+
+_ingress_setup() {
+    if [ "$(_mount_ns_state)" = private ]; then
+        _ingress_failed="the hook cannot reach the host's mount namespace (nsenter is needed)"; return 1
+    fi
+    if ! _is_xa="$(_ingress_ipv4 "$XRAY_ADDR")" || ! _is_ua="$(_ingress_ipv4 "$UNIFI_ADDR")"; then
+        _ingress_failed="tunnel addresses must be single IPv4 addresses"; return 1
+    fi
+    if [ ! -s "$WG_DIR/wg_private.key" ] || [ ! -s "$WG_DIR/unifi_public.key" ]; then
+        _ingress_failed="WireGuard keys are missing"; return 1
+    fi
+    # The kernel's socket binds every address: admit only loopback before it exists.
+    fw_lock >/dev/null 2>&1 || { _ingress_failed="could not install the WireGuard port guard"; return 1; }
+    # The root-namespace rules come first, so no packet from the veth is ever
+    # forwarded past the proxy (they name links that do not exist yet).
+    _ingress_rules_add || return 1
+    _ingress_step ip netns add "$INGRESS_NS" || return 1
+    _ingress_wg_link || return 1
+    _ingress_step ip link add "$INGRESS_VETH" type veth peer name "$INGRESS_VETH_NS" \
+        netns "$INGRESS_NS" || return 1
+    # The route to the tunnel side carries the tunnel MTU, so Xray's sockets
+    # advertise an MSS that fits the tunnel instead of relying on path-MTU
+    # discovery through NAT; LAN route traffic, from another address, keeps
+    # full-size packets.
+    _ingress_step ip addr add "$INGRESS_HOST_IP/30" dev "$INGRESS_VETH" || return 1
+    _ingress_step ip link set "$INGRESS_VETH" mtu "$INGRESS_MTU" up || return 1
+    _ingress_step ip route replace "$INGRESS_NS_IP/32" dev "$INGRESS_VETH" mtu "$WG_MTU" || return 1
+    _ingress_step ip -n "$INGRESS_NS" link set lo up || return 1
+    _ingress_step ip -n "$INGRESS_NS" addr add "$_is_xa/32" dev "$INGRESS_WG" || return 1
+    _ingress_step ip -n "$INGRESS_NS" link set "$INGRESS_WG" mtu "$WG_MTU" up || return 1
+    _ingress_step ip -n "$INGRESS_NS" addr add "$INGRESS_NS_IP/30" dev "$INGRESS_VETH_NS" || return 1
+    _ingress_step ip -n "$INGRESS_NS" link set "$INGRESS_VETH_NS" mtu "$INGRESS_MTU" up || return 1
+    # Forward between the two links, whatever source address the UniFi client
+    # uses: traffic out through the veth, replies back into the tunnel.
+    # shellcheck disable=SC2016 # expanded by the namespaced shell
+    _ingress_step ip netns exec "$INGRESS_NS" sh -c '
+        echo 1 > /proc/sys/net/ipv4/ip_forward || exit 1
+        for c in all default "$1" "$2"; do
+            echo 0 > "/proc/sys/net/ipv4/conf/$c/rp_filter" || exit 1
+        done' sh "$INGRESS_WG" "$INGRESS_VETH_NS" || return 1
+    _ingress_step ip -n "$INGRESS_NS" route add "$_is_ua/32" dev "$INGRESS_WG" || return 1
+    _ingress_step ip -n "$INGRESS_NS" route add default via "$INGRESS_HOST_IP" \
+        dev "$INGRESS_VETH_NS" || return 1
+    _ingress_step ip -n "$INGRESS_NS" route add default dev "$INGRESS_WG" table 100 || return 1
+    _ingress_step ip -n "$INGRESS_NS" rule add pref 100 iif "$INGRESS_VETH_NS" lookup 100 || return 1
+    _ingress_step ip netns exec "$INGRESS_NS" iptables -t nat -A POSTROUTING \
+        -o "$INGRESS_VETH_NS" -j SNAT --to-source "$INGRESS_NS_IP" || return 1
+    [ "$LAN_ROUTE" = on ] && [ -z "$(_ingress_rt_blocker)" ] || return 0
+    # LAN route mode: a second veth pair carries the LAN traffic UniFi routes
+    # here. The namespace sends it on through the first pair to Xray (SNATed
+    # like tunnel traffic) and returns the replies through the second pair.
+    _ingress_step ip link add "$INGRESS_LR" type veth peer name "$INGRESS_LR_NS" \
+        netns "$INGRESS_NS" || return 1
+    _ingress_step ip addr add "$INGRESS_LR_HOST_IP/30" dev "$INGRESS_LR" || return 1
+    # No WireGuard on this path: full-size packets (the MSS clamp below covers
+    # LANs with a larger MTU).
+    _ingress_step ip link set "$INGRESS_LR" mtu "$INGRESS_MTU" up || return 1
+    _ingress_step ip -n "$INGRESS_NS" addr add "$INGRESS_LR_NS_IP/30" dev "$INGRESS_LR_NS" || return 1
+    _ingress_step ip -n "$INGRESS_NS" link set "$INGRESS_LR_NS" mtu "$INGRESS_MTU" up || return 1
+    # Only finished packets leave the pair, MTU-sized and checksummed, as they
+    # do from UniFi's WireGuard client. Otherwise Xray's TSO/GSO packets reach
+    # the LAN driver for segmentation and checksumming, which it never does on
+    # the WireGuard path. ponytail: best effort without ethtool; the lab checks sizes.
+    if have ethtool; then
+        ethtool -K "$INGRESS_LR" tx off tso off gso off gro off >/dev/null 2>&1 || true
+        ip netns exec "$INGRESS_NS" ethtool -K "$INGRESS_LR_NS" tx off tso off gso off gro off \
+            >/dev/null 2>&1 || true
+    fi
+    # shellcheck disable=SC2016 # expanded by the namespaced shell
+    _ingress_step ip netns exec "$INGRESS_NS" sh -c '
+        echo 0 > "/proc/sys/net/ipv4/conf/$1/rp_filter" &&
+        iptables -t mangle -A PREROUTING -i "$1" -m conntrack --ctstate NEW \
+            -j CONNMARK --set-xmark 0x1/0x1 &&
+        iptables -t mangle -A PREROUTING -i "$2" -m connmark --mark 0x1/0x1 \
+            -j MARK --set-xmark 0x1/0x1' sh "$INGRESS_LR_NS" "$INGRESS_VETH_NS" || return 1
+    _ingress_step ip -n "$INGRESS_NS" route add default via "$INGRESS_LR_HOST_IP" \
+        dev "$INGRESS_LR_NS" table 101 || return 1
+    _ingress_step ip -n "$INGRESS_NS" rule add pref 90 fwmark 0x1/0x1 lookup 101 || return 1
+    # Towards Xray from their own address, which the tunnel MTU route misses.
+    _ingress_step ip -n "$INGRESS_NS" addr add "$INGRESS_LR_SRC/32" dev "$INGRESS_VETH_NS" || return 1
+    _ingress_step ip netns exec "$INGRESS_NS" iptables -t nat -I POSTROUTING 1 -o "$INGRESS_VETH_NS" \
+        -m connmark --mark 0x1/0x1 -j SNAT --to-source "$INGRESS_LR_SRC" || return 1
+    _ingress_step ip route replace "$INGRESS_LR_SRC/32" dev "$INGRESS_VETH" || return 1
+    _ingress_rt_route
+}
+
+# LAN route mode (LAN_ROUTE=on). UniFi's Policy Table sends LAN traffic to the
+# VPN client's table; a lower-metric default route there sends it into our
+# second veth pair instead of WireGuard. UniFi's whole pipeline still runs
+# first: its marking, NAT (DNS interception, hotspot), the main and Tailscale
+# tables, and the FORWARD firewall (which sees pu-lr0, not wgclt, as the egress
+# interface). The namespace passes the traffic to Xray's TPROXY path through
+# the first pair and returns the replies through the second, where the gateway
+# drops all but replies of connections it forwarded there itself; those go on
+# through UniFi's FORWARD chain (its threat blocklists) like replies from wgclt
+# do. Traffic the
+# gateway sends through the client itself (UniFi's DNS forwarder for it) takes
+# the pair too; of that, only replies come back in.
+
+# The UniFi VPN client's routing table (the one whose default route uses it).
+_ingress_rt_table() {
+    _rt_if="$(unifi_client_if)"; [ -n "$_rt_if" ] || return 1
+    ip route show table all 2>/dev/null | awk -v dev="$_rt_if" '
+        $1 == "default" && $2 == "dev" && $3 == dev {
+            for (i = 4; i < NF; i++) if ($i == "table") { print $(i + 1); found = 1; exit }
+        }
+        END { exit !found }'
+}
+
+# Why the mode cannot run here, if it cannot: replies arrive with remote
+# sources on pu-lr0, which strict reverse-path filtering would drop.
+_ingress_rt_blocker() {
+    [ "$(cat /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null)" != 1 ] \
+        || echo "net.ipv4.conf.all.rp_filter is strict (1)"
+}
+
+# Route the client's table into the pair (once it exists).
+_ingress_rt_route() {
+    [ "$LAN_ROUTE" = on ] && [ -z "$(_ingress_rt_blocker)" ] || return 0
+    ip link show "$INGRESS_LR" >/dev/null 2>&1 || return 0
+    _ingress_step sh -c "echo 0 > /proc/sys/net/ipv4/conf/$INGRESS_LR/rp_filter" || return 1
+    _rr_tbl="$(_ingress_rt_table)" || return 0
+    _ingress_step ip route replace default via "$INGRESS_LR_NS_IP" dev "$INGRESS_LR" \
+        table "$_rr_tbl" metric "$INGRESS_RT_METRIC"
+}
+
+_ingress_rt_ok() {
+    [ "$LAN_ROUTE" = on ] && [ -z "$(_ingress_rt_blocker)" ] || return 0
+    iptables -C "$INGRESS_IN_CHAIN" -i "$INGRESS_LR" -m conntrack --ctstate ESTABLISHED,RELATED \
+            --ctdir REPLY -j ACCEPT 2>/dev/null \
+        && iptables -C "$INGRESS_IN_CHAIN" -i "$INGRESS_LR" -j DROP 2>/dev/null \
+        && iptables -C FORWARD -i "$INGRESS_LR" -m conntrack --ctdir ORIGINAL -j DROP 2>/dev/null \
+        && iptables -C FORWARD -i "$INGRESS_LR" -m conntrack ! --ctstate ESTABLISHED,RELATED \
+            -j DROP 2>/dev/null \
+        && iptables -t mangle -C POSTROUTING -o "$INGRESS_LR" -p tcp \
+            --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null
+}
+
+# Root-namespace rules of the mode; they name pu-lr0 before it exists.
+_ingress_rt_add() {
+    _ingress_rt_del
+    if [ "$LAN_ROUTE" = on ] && _ra_why="$(_ingress_rt_blocker)" && [ -n "$_ra_why" ]; then
+        printf '%s\n' "$_ra_why" | atomic_write "$INGRESS_RUN/lan-route.error" 644 || true
+        return 0
+    fi
+    rm -f "$INGRESS_RUN/lan-route.error"
+    [ "$LAN_ROUTE" = on ] || return 0
+    # For the gateway itself, only replies of its own connections through the
+    # pair (UniFi's DNS forwarder for the client sends there too).
+    _ingress_step iptables -I "$INGRESS_IN_CHAIN" 1 -i "$INGRESS_LR" -j DROP || return 1
+    _ingress_step iptables -I "$INGRESS_IN_CHAIN" 1 -i "$INGRESS_LR" -m conntrack \
+        --ctstate ESTABLISHED,RELATED --ctdir REPLY -j ACCEPT || return 1
+    # Nothing but replies, of connections the gateway forwarded into the pair.
+    # Those are not accepted here: UniFi's FORWARD chain, its threat blocklists
+    # included, decides on them as on replies from wgclt.
+    _ingress_step iptables -I FORWARD 1 -i "$INGRESS_LR" -m conntrack ! --ctstate ESTABLISHED,RELATED \
+        -j DROP || return 1
+    _ingress_step iptables -I FORWARD 1 -i "$INGRESS_LR" -m conntrack --ctdir ORIGINAL -j DROP || return 1
+    # Clamp like UniFi does for wgclt; the counter shows what its firewall let through.
+    _ingress_step iptables -t mangle -A POSTROUTING -o "$INGRESS_LR" -p tcp \
+        --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu || return 1
+    _ingress_rt_route
+}
+
+# Idempotent; the route goes with the pair.
+_ingress_rt_del() {
+    while iptables -D FORWARD -i "$INGRESS_LR" -m conntrack --ctdir ORIGINAL -j DROP 2>/dev/null; do :; done
+    while iptables -D FORWARD -i "$INGRESS_LR" -m conntrack ! --ctstate ESTABLISHED,RELATED \
+        -j DROP 2>/dev/null; do :; done
+    # The rules of earlier versions, which accepted the replies before UniFi's chain.
+    while iptables -D FORWARD -i "$INGRESS_LR" -m conntrack --ctstate ESTABLISHED,RELATED \
+        --ctdir REPLY -j ACCEPT 2>/dev/null; do :; done
+    while iptables -D FORWARD -i "$INGRESS_LR" -j DROP 2>/dev/null; do :; done
+    while iptables -t mangle -D POSTROUTING -o "$INGRESS_LR" -p tcp \
+        --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
+    return 0
+}
+
+# "on (...)" / "off" / "blocked: why" for status.
+ingress_rt_status() {
+    [ "$LAN_ROUTE" = on ] || { echo off; return 0; }
+    [ ! -s "$INGRESS_RUN/lan-route.error" ] || { echo "blocked: $(cat "$INGRESS_RUN/lan-route.error")"; return 0; }
+    _rs_tbl="$(_ingress_rt_table)" || { echo "on, waiting for a Policy Table route to the VPN client"; return 0; }
+    ip route show table "$_rs_tbl" 2>/dev/null | grep -q "^default via $INGRESS_LR_NS_IP dev $INGRESS_LR " \
+        || { echo "on, route into table $_rs_tbl missing (the guard timer restores it within 30 s)"; return 0; }
+    _rs_syn="$(iptables -t mangle -L POSTROUTING -v -x -n 2>/dev/null \
+        | awk -v dev="$INGRESS_LR" '$0 ~ /TCPMSS/ && $0 ~ " " dev " " { print $1; exit }')"
+    echo "on via table $_rs_tbl (${_rs_syn:-0} TCP connections passed UniFi's firewall)"
+}
+
+# Root-namespace rules: TPROXY every TCP/UDP packet from the veth to the core,
+# admit from the veth only the TCP/UDP that TPROXY marked for the core and ICMP,
+# keep the core's listener off every other interface, never forward from the
+# veth (no tunnel traffic may bypass the proxy), and deliver the veth's traffic
+# locally.
+#
+# Should the TPROXY rule ever be lost, the veth's TCP and UDP would reach every
+# service the gateway runs on a wildcard address (everything from the veth is
+# delivered locally). Only what TPROXY handed to the core carries its mark (no
+# xt_socket needed, which UniFi kernels lack); besides it only ICMP, errors
+# included, gets in, no other protocol. The project's chains, in order, one
+# rule per line: <table> <chain> <rule...>.
+_ingress_chain_rules() {
+    _ir_tp="-j TPROXY --on-ip $INGRESS_HOST_IP --on-port $INGRESS_PORT --tproxy-mark $INGRESS_MARK"
+    cat <<EOF
+mangle $INGRESS_TP_CHAIN -p tcp $_ir_tp
+mangle $INGRESS_TP_CHAIN -p udp $_ir_tp
+filter $INGRESS_IN_CHAIN -i $INGRESS_VETH -m mark --mark $INGRESS_MARK -j ACCEPT
+filter $INGRESS_IN_CHAIN -i $INGRESS_VETH -p icmp -j ACCEPT
+filter $INGRESS_IN_CHAIN -i $INGRESS_VETH -j DROP
+filter $INGRESS_IN_CHAIN -p tcp --dport $INGRESS_PORT -j DROP
+filter $INGRESS_IN_CHAIN -p udp --dport $INGRESS_PORT -j DROP
+EOF
+}
+
+# -C checks every chain rule, -A appends them (the chains are new or flushed).
+_ingress_chain_each() {   # -C|-A
+    while read -r _ce_t _ce_c _ce_r; do
+        # shellcheck disable=SC2086 # a rule is a fixed list of words
+        if [ "$1" = -C ]; then iptables -t "$_ce_t" -C "$_ce_c" $_ce_r 2>/dev/null || return 1
+        else _ingress_step iptables -t "$_ce_t" -A "$_ce_c" $_ce_r || return 1; fi
+    done <<EOF
+$(_ingress_chain_rules)
+EOF
+}
+
+_ingress_rules_ok() {
+    iptables -t mangle -C PREROUTING -i "$INGRESS_VETH" -j "$INGRESS_TP_CHAIN" 2>/dev/null \
+        && _ingress_chain_each -C \
+        && _input_first iptables "$INGRESS_IN_CHAIN" "$FW_CHAIN" \
+        && iptables -C FORWARD -i "$INGRESS_VETH" -j DROP 2>/dev/null \
+        && ip rule show 2>/dev/null | grep -q "^$INGRESS_PREF:.* iif $INGRESS_VETH .*lookup $INGRESS_TABLE" \
+        && ip route show table "$INGRESS_TABLE" 2>/dev/null | grep -q '^local default dev lo' \
+        && _ingress_rt_ok
+}
+
+_ingress_rules_add() {
+    iptables -t mangle -N "$INGRESS_TP_CHAIN" 2>/dev/null \
+        || _ingress_step iptables -t mangle -F "$INGRESS_TP_CHAIN" || return 1
+    iptables -N "$INGRESS_IN_CHAIN" 2>/dev/null \
+        || _ingress_step iptables -F "$INGRESS_IN_CHAIN" || return 1
+    _ingress_chain_each -A || return 1
+    iptables -t mangle -C PREROUTING -i "$INGRESS_VETH" -j "$INGRESS_TP_CHAIN" 2>/dev/null \
+        || _ingress_step iptables -t mangle -I PREROUTING 1 -i "$INGRESS_VETH" \
+            -j "$INGRESS_TP_CHAIN" || return 1
+    _input_first iptables "$INGRESS_IN_CHAIN" "$FW_CHAIN" \
+        || _ingress_step iptables -I INPUT 1 -j "$INGRESS_IN_CHAIN" || return 1
+    iptables -C FORWARD -i "$INGRESS_VETH" -j DROP 2>/dev/null \
+        || _ingress_step iptables -I FORWARD 1 -i "$INGRESS_VETH" -j DROP || return 1
+    _ingress_step ip route replace local 0.0.0.0/0 dev lo table "$INGRESS_TABLE" || return 1
+    ip rule show 2>/dev/null | grep -q "^$INGRESS_PREF:.* iif $INGRESS_VETH .*lookup $INGRESS_TABLE" \
+        || _ingress_step ip rule add pref "$INGRESS_PREF" iif "$INGRESS_VETH" \
+            lookup "$INGRESS_TABLE" || return 1
+    _ingress_rt_add || return 1
+    _ingress_rules_ok || { _ingress_failed="the root-namespace rules did not verify"; return 1; }
+}
+
+_ingress_rules_del() {
+    if have iptables; then
+        _ingress_rt_del
+        while iptables -t mangle -D PREROUTING -i "$INGRESS_VETH" -j "$INGRESS_TP_CHAIN" 2>/dev/null; do :; done
+        iptables -t mangle -F "$INGRESS_TP_CHAIN" 2>/dev/null || true
+        iptables -t mangle -X "$INGRESS_TP_CHAIN" 2>/dev/null || true
+        while iptables -D INPUT -j "$INGRESS_IN_CHAIN" 2>/dev/null; do :; done
+        iptables -F "$INGRESS_IN_CHAIN" 2>/dev/null || true
+        iptables -X "$INGRESS_IN_CHAIN" 2>/dev/null || true
+        while iptables -D FORWARD -i "$INGRESS_VETH" -j DROP 2>/dev/null; do :; done
+    fi
+    if have ip; then
+        while ip rule del pref "$INGRESS_PREF" iif "$INGRESS_VETH" lookup "$INGRESS_TABLE" 2>/dev/null; do :; done
+        ip route flush table "$INGRESS_TABLE" 2>/dev/null || true
+    fi
+    return 0
+}
+
+# Idempotent: removes every part of the kernel path that exists. The links go
+# first, so no packet leaves the veth once its rules are gone, and deleting the
+# WireGuard device closes its UDP socket before this returns (a namespace is
+# torn down asynchronously), so the port is free for the next start.
+ingress_down() {
+    if have ip; then
+        ip link del "$INGRESS_VETH" 2>/dev/null || true
+        ip link del "$INGRESS_LR" 2>/dev/null || true
+        ip -n "$INGRESS_NS" link del "$INGRESS_WG" 2>/dev/null || true
+        ip link del "$INGRESS_WG" 2>/dev/null || true
+        ip netns del "$INGRESS_NS" 2>/dev/null || true
+    fi
+    _ingress_rules_del
+    rm -f "$INGRESS_ACTIVE" "$INGRESS_OVERLAY"
+    return 0
+}
+
+# ExecStartPre of a kernel-capable core: bring the kernel path up, or fall back
+# to the core's own WireGuard. Fails only if no overlay can be written at all.
+ingress_up() {
+    ingress_down
+    rm -f "$INGRESS_ERROR"
+    ingress_overlay userspace || { echo "proxy-unifi: cannot write $INGRESS_OVERLAY" >&2; return 1; }
+    if ! ingress_wanted; then
+        fw_unlock
+        return 0
+    fi
+    _ingress_failed=""
+    _iu_fails="$(cat "$INGRESS_FAILS" 2>/dev/null)" || _iu_fails=0
+    if _uint "$_iu_fails" && [ "$_iu_fails" -ge 3 ]; then
+        _ingress_failed="the core did not come up on the kernel path (Restart in the menu tries again)"
+    elif _ingress_setup && ingress_overlay kernel && : > "$INGRESS_ACTIVE"; then
+        echo "proxy-unifi: kernel WireGuard ingress up ($INGRESS_WG in netns $INGRESS_NS -> $(engine_label) $INGRESS_HOST_IP:$INGRESS_PORT)"
+        _iu_ports="$(ingress_udp_conflicts)" || _iu_ports=""
+        [ -z "$_iu_ports" ] || echo "proxy-unifi: replies from remote UDP $_iu_ports cannot reach tunnel clients (the gateway itself listens there)"
+        return 0
+    fi
+    _ingress_failed="${_ingress_failed:-setup failed}"
+    echo "proxy-unifi: kernel WireGuard ingress unavailable, using $(engine_label)'s own WireGuard: $_ingress_failed" >&2
+    ingress_down
+    fw_unlock
+    printf '%s\n' "$_ingress_failed" | atomic_write "$INGRESS_ERROR" 644 || true
+    ingress_overlay userspace
+}
+
+# The core (Xray or sing-box) answers a transparent UDP flow from a socket bound
+# to the remote address and port. That bind fails for ports the gateway holds on
+# a wildcard address without SO_REUSEADDR, so those replies are lost. Probe each
+# such port exactly as the core binds (IP_TRANSPARENT, SO_REUSEADDR; Xray's
+# SO_REUSEPORT never helps across users) and print "ports port/owner, ..." for
+# the ports that fail, or nothing. The kernel WireGuard device's own port is no
+# conflict worth naming.
+ingress_udp_conflicts() {
+    py - "$WG_PORT" <<'PYEOF' 2>/dev/null
+import errno, os, socket, sys
+IP_TRANSPARENT = 19
+ports = set()
+for table in ("/proc/net/udp", "/proc/net/udp6"):
+    try:
+        with open(table, encoding="ascii") as rows:
+            next(rows)
+            for row in rows:
+                fields = row.split()
+                address, port = fields[1].rsplit(":", 1)
+                if int(address, 16) == 0 and int(port, 16) != int(sys.argv[1]):
+                    ports.add((int(port, 16), fields[9]))
+    except (OSError, ValueError, IndexError, StopIteration):
+        pass
+owners = {}
+for pid in filter(str.isdigit, os.listdir("/proc")):
+    try:
+        for fd in os.listdir("/proc/%s/fd" % pid):
+            target = os.readlink("/proc/%s/fd/%s" % (pid, fd))
+            if target.startswith("socket:["):
+                with open("/proc/%s/comm" % pid, encoding="utf-8", errors="replace") as comm:
+                    owners.setdefault(target[8:-1], comm.read().strip())
+    except OSError:
+        pass
+busy = {}
+for port, inode in sorted(ports):
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.setsockopt(socket.SOL_IP, IP_TRANSPARENT, 1)
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        probe.bind(("198.51.100.1", port))
+    except OSError as error:
+        if error.errno == errno.EADDRINUSE:
+            busy.setdefault(port, owners.get(inode) or "kernel")
+    finally:
+        probe.close()
+# Ports in the ephemeral range belong to short-lived client sockets (dnsmasq's
+# upstream queries) and change all the time: name only their programs. Those
+# of the kernel are WireGuard clients' random ports, which no one dials.
+try:
+    with open("/proc/sys/net/ipv4/ip_local_port_range") as span:
+        low, high = map(int, span.read().split())
+except (OSError, ValueError):
+    low, high = 32768, 60999
+fixed = ["%d/%s" % item for item in sorted(busy.items()) if not low <= item[0] <= high]
+ephemeral = sorted({owner for port, owner in busy.items() if low <= port <= high and owner != "kernel"})
+parts = ["ports " + ", ".join(fixed)] if fixed else []
+if ephemeral:
+    parts.append("ephemeral ports of " + ", ".join(ephemeral))
+print(" and ".join(parts))
+PYEOF
+}
+
+# Seconds since the UniFi client's last handshake with the kernel device.
+ingress_handshake_age() {
+    _ih_at="$(ip netns exec "$INGRESS_NS" wg show "$INGRESS_WG" latest-handshakes 2>/dev/null \
+        | awk 'NR == 1 { print $2 }')"
+    _uint "$_ih_at" || return 1
+    [ "$_ih_at" -gt 0 ] || { echo never; return 0; }
+    echo "$(( $(date +%s) - _ih_at ))s ago"
 }
 
 install_service() {
@@ -1362,7 +2116,8 @@ install_service() {
     else
         systemctl enable "$SERVICE_NAME" >/dev/null 2>&1 || fatal "could not enable service autostart"
     fi
-    if [ -s "$SUB_URL_FILE" ]; then
+    sub_migrate
+    if sub_any; then
         enable_refresh_timer || fatal "could not enable subscription refresh timer"
     else
         write_refresh_timer || true
@@ -1417,6 +2172,7 @@ EOF
         || fatal "could not start firewall guard timer"
     systemctl enable --now "$SERVICE_NAME-autoupdate.timer" >/dev/null 2>&1 \
         || fatal "could not start the update timer"
+    if [ "$FALLBACK" = on ]; then fallback_set on; fi
 }
 
 # Rebuild the active link's config with this version's generators, so a fix in
@@ -1462,11 +2218,10 @@ _build_config_file() {
             --peer-pubkey-file "$WG_DIR/unifi_public.key" --port "$WG_PORT" \
             --address "$XRAY_ADDR" --mtu "$WG_MTU" --loglevel "$(sb_loglevel)" \
             > "$tmpcfg" || fatal "config generation failed (check the link)"
-        if [ -x "$SBIN" ]; then
-            chown root:"$SERVICE_GROUP" "$tmpcfg"; chmod 640 "$tmpcfg"
-            validate_as_service "$SBIN" check -c "$tmpcfg" >/dev/null 2>&1 \
-                || fatal "sing-box rejected the generated config"
-        fi
+        chown root:"$SERVICE_GROUP" "$tmpcfg"; chmod 640 "$tmpcfg"
+        validate_as_service "$SBIN" check -c "$tmpcfg" >/dev/null 2>&1 \
+            || fatal "sing-box rejected the generated config"
+        validate_ingress_overlay singbox "$tmpcfg"
     else
         set --
         [ -n "$INNER_DNS" ] && set -- --dns "$INNER_DNS"
@@ -1483,12 +2238,20 @@ _build_config_file() {
             chown root:"$SERVICE_GROUP" "$tmpcfg"; chmod 640 "$tmpcfg"
             validate_as_service "$XRAY" run -test -config "$tmpcfg" -format json >/dev/null 2>&1 \
                 || fatal "xray rejected the generated config (-test failed)"
+            validate_ingress_overlay xray "$tmpcfg"
         fi
     fi
     [ -s "$tmpcfg" ] || fatal "generated config is empty"
-    mv -f "$tmpcfg" "$CONFIG" || fatal "could not install config"
-    chown root:"$SERVICE_GROUP" "$CONFIG"; chmod 640 "$CONFIG"
-    printf '%s' "$_eng" | atomic_write "$ENGINE_FILE" 600 || fatal "could not write engine marker"
+    _activate_config "$tmpcfg" "$_eng"
+}
+
+# Make a validated candidate the running config of <engine> (none for a pool).
+_activate_config() {   # <candidate or -> <engine>
+    if [ "$1" != - ]; then
+        mv -f "$1" "$CONFIG" || fatal "could not install config"
+        chown root:"$SERVICE_GROUP" "$CONFIG"; chmod 640 "$CONFIG"
+    fi
+    printf '%s' "$2" | atomic_write "$ENGINE_FILE" 600 || fatal "could not write engine marker"
     rm -f "$SERVER_CACHE" 2>/dev/null || true   # server changed -> drop the menu cache
     # Refresh the systemd unit so ExecStart matches the (possibly changed) engine.
     if [ -f "$SERVICE_FILE" ]; then
@@ -1496,13 +2259,14 @@ _build_config_file() {
     fi
 }
 
+_awg_valid_id() {
+    case "$1" in ????????-????-????-????-????????????) : ;; *) return 1 ;; esac
+    case "$1" in *[!0-9a-f-]*) return 1 ;; esac
+}
+
 awg_selected_profile() {
     _asp_id="$(cat "$AWG_SELECTED" 2>/dev/null || true)"
-    case "$_asp_id" in
-        ????????-????-????-????-????????????) : ;;
-        *) return 1 ;;
-    esac
-    case "$_asp_id" in *[!0-9a-f-]*) return 1 ;; esac
+    _awg_valid_id "$_asp_id" || return 1
     _asp_path="$AWG_PROFILES_DIR/${_asp_id}.conf"
     [ -f "$_asp_path" ] && [ ! -L "$_asp_path" ] || return 1
     printf '%s\n' "$_asp_path"
@@ -1529,13 +2293,7 @@ _build_awg_profile() {
     chown root:"$SERVICE_GROUP" "$_tmpcfg"; chmod 640 "$_tmpcfg"
     validate_as_service "$ABIN" check -c "$_tmpcfg" >/dev/null 2>&1 \
         || fatal "the AmneziaWG core rejected this profile"
-    mv -f "$_tmpcfg" "$CONFIG" || fatal "could not install AmneziaWG config"
-    chown root:"$SERVICE_GROUP" "$CONFIG"; chmod 640 "$CONFIG"
-    printf 'awg' | atomic_write "$ENGINE_FILE" 600 || fatal "could not write engine marker"
-    rm -f "$SERVER_CACHE" 2>/dev/null || true
-    if [ -f "$SERVICE_FILE" ]; then
-        write_service || fatal "could not update the systemd service"
-    fi
+    _activate_config "$_tmpcfg" awg
 }
 
 regen_config() {
@@ -1574,19 +2332,16 @@ _build_pool() {
     chown root:"$SERVICE_GROUP" "$_stage"/*.json; chmod 640 "$_stage"/*.json
     validate_as_service "$XRAY" run -test -confdir "$_stage" >/dev/null 2>&1 \
         || fatal "xray rejected the pool profile (-test failed)"
+    validate_ingress_overlay xray "$_stage/01-provider.json" "$_stage/99-overlay.json"
     ensure_run_dir
     _old_pool="$RUN_DIR/pool.old"
     rm -rf "$_old_pool"
     [ -d "$POOL_DIR" ] && mv "$POOL_DIR" "$_old_pool"
     mv "$_stage" "$POOL_DIR" || { [ -d "$_old_pool" ] && mv "$_old_pool" "$POOL_DIR"; fatal "could not install pool dir"; }
     rm -rf "$_old_pool"
-    printf 'xraypool' | atomic_write "$ENGINE_FILE" 600 || fatal "could not write engine marker"
-    rm -f "$SERVER_CACHE" 2>/dev/null || true   # server changed -> drop the menu cache
     # pool mode has no single config.json; clear a stale one so status is accurate
     rm -f "$CONFIG" 2>/dev/null || true
-    if [ -f "$SERVICE_FILE" ]; then
-        write_service || fatal "could not update the systemd service"
-    fi
+    _activate_config - xraypool
 }
 
 # Import a JSON balancer/pool profile from a file (or piped content already saved
@@ -1594,6 +2349,14 @@ _build_pool() {
 cmd_import_json() {
     _src="$1"
     [ -s "$_src" ] || fatal "empty profile"
+    # The caller's file may still be edited. Validate and retain one private,
+    # bounded input snapshot so regeneration uses the bytes that were applied.
+    ensure_run_dir
+    _profile_candidate="$RUN_DIR/profile.candidate"
+    ( umask 077; head -c 2000001 "$_src" > "$_profile_candidate" ) || fatal "could not read profile"
+    { [ -s "$_profile_candidate" ] && [ "$(wc -c < "$_profile_candidate")" -le 2000000 ]; } \
+        || fatal "profile is empty or larger than 2000000 bytes"
+    _src="$_profile_candidate"
     load_settings
     _cmd_owned=0
     if [ -z "$TXN_DIR" ]; then txn_begin; _cmd_owned=1; fi
@@ -1603,7 +2366,7 @@ cmd_import_json() {
     # a pool import supersedes any single link + subscription selection
     rm -f "$OUTBOUND_LINK" 2>/dev/null || true
     rm -f "$AWG_SELECTED" 2>/dev/null || true
-    [ "${_FROM_SUB:-0}" = "1" ] || rm -f "$SUB_SELECTED" "$SUB_SELECTED_META" 2>/dev/null || true
+    sub_forget_manual
     save_settings
     restart_service || fatal "profile was valid, but the service failed its startup health check"
     [ "$_cmd_owned" = 1 ] && txn_commit
@@ -1638,10 +2401,7 @@ cmd_import() {
     rm -rf "$POOL_DIR" "$POOL_SRC" 2>/dev/null || true
     rm -f "$AWG_SELECTED" 2>/dev/null || true
     save_settings
-    # A manual import detaches any subscription selection (so a later 'sub refresh'
-    # won't think this hand-picked link came from the subscription). sub_select sets
-    # _FROM_SUB=1 to keep its own marker.
-    [ "${_FROM_SUB:-0}" = "1" ] || rm -f "$SUB_SELECTED" "$SUB_SELECTED_META" 2>/dev/null || true
+    sub_forget_manual
     # Apply immediately (starts the service even if autostart is off; the unit's
     # ConditionPathExists is now satisfied because config.json exists).
     restart_service || fatal "link was valid, but the service failed its startup health check"
@@ -1713,9 +2473,15 @@ cmd_status() {
         if [ -x "$XRAY" ]; then echo "core:      $(core_version "$XRAY")"; else echo "core:      xray not installed"; fi
     fi
     echo "server:    $(current_server)"
-    # The sing-box-based cores bind the WG port on all interfaces; a firewall
-    # rule blocks non-loopback access. Report the protection actually in effect.
-    if [ "$_eng" = "singbox" ] || [ "$_eng" = "awg" ]; then
+    if [ "$FALLBACK" = on ]; then
+        echo "fallback:  on, $(fallback_status)"
+    else
+        echo "fallback:  off"
+    fi
+    # The sing-box-based cores and kernel WireGuard bind the WG port on all
+    # interfaces; a firewall rule blocks non-loopback access. Report the
+    # protection actually in effect.
+    if [ "$_eng" = "singbox" ] || [ "$_eng" = "awg" ] || ingress_active; then
         if fw_is_locked "$WG_PORT"; then
             echo "wg listen: 0.0.0.0:${WG_PORT} (loopback only; LAN/WAN blocked by firewall)  mtu=${WG_MTU}"
         else
@@ -1724,8 +2490,36 @@ cmd_status() {
     else
         echo "wg listen: $(wg_endpoint)  mtu=${WG_MTU}"
     fi
+    if [ "$_eng" != awg ]; then
+        if ingress_active; then
+            _st_hs="$(ingress_handshake_age)" || _st_hs=""
+            echo "ingress:   kernel WireGuard -> $(engine_label) transparent proxy${_st_hs:+ (last handshake $_st_hs)}"
+            echo "lan route: $(ingress_rt_status)"
+            if [ "$(id -u)" = 0 ]; then
+                _st_udp="$(ingress_udp_conflicts)" || _st_udp=""
+                [ -z "$_st_udp" ] || echo "udp note:  replies from remote $_st_udp cannot reach tunnel clients"
+            fi
+        elif [ "$INGRESS" = userspace ]; then
+            echo "ingress:   userspace ($(engine_label)'s own WireGuard, as configured)"
+        elif [ "$act" = active ] && [ -s "$INGRESS_ERROR" ]; then
+            c_ylw "ingress:   userspace; kernel setup failed: $(cat "$INGRESS_ERROR")"
+        elif ! ingress_wanted; then
+            echo "ingress:   userspace (kernel mode needs ip, wg, iptables, WG listen 127.0.0.1, IPv4 tunnel addresses)"
+        elif [ "$act" = active ]; then
+            c_ylw "ingress:   userspace (kernel WireGuard applies at the next restart)"
+        else
+            echo "ingress:   kernel WireGuard (once the service runs)"
+        fi
+        ingress_active || [ "$LAN_ROUTE" = off ] || echo "lan route: on, inactive until kernel WireGuard ingress runs"
+    else
+        echo "ingress:   userspace (AmneziaWG has its own WireGuard; kernel ingress and LAN route need an Xray or sing-box node)"
+    fi
     if have ss; then
         if socket_listening "$WG_PORT"; then c_grn "udp/${WG_PORT}: listening"; else c_ylw "udp/${WG_PORT}: not listening"; fi
+        if ingress_active; then
+            if tcp_socket_listening "$INGRESS_PORT"; then c_grn "tcp/${INGRESS_PORT}: listening (transparent proxy)"
+            else c_ylw "tcp/${INGRESS_PORT}: not listening (transparent proxy)"; fi
+        fi
     fi
 }
 
@@ -1754,9 +2548,10 @@ current_protocol() {
     esac
 }
 
-cmd_logs()    { journalctl -u "$SERVICE_NAME" -u "$SERVICE_NAME-autoupdate" "$@"; }
-cmd_start()   { systemctl start "$SERVICE_NAME"; }
-cmd_restart() { systemctl restart "$SERVICE_NAME"; }
+# The core's journal, with the fallback watchdog's switches between its lines.
+cmd_logs()    { journalctl -u "$SERVICE_NAME" -u "$FB_SERVICE_NAME" -u "$SERVICE_NAME-autoupdate" "$@"; }
+cmd_start()   { ingress_retry; systemctl start "$SERVICE_NAME"; }
+cmd_restart() { ingress_retry; systemctl restart "$SERVICE_NAME"; }
 
 # Restart the service and confirm it actually came up. Returns nonzero (and does
 # not claim success) if the unit is not active shortly after the restart, so a
@@ -1774,10 +2569,10 @@ _socket_listening() {
 socket_listening() { _socket_listening -lun "$1"; }
 tcp_socket_listening() { _socket_listening -ltn "$1"; }
 
-socket_owned_by_pid() {
-    _port="$1"; _pid="$2"
+# No globals: callers such as ping keep their own _port and _pid (a probe core to stop).
+socket_owned_by_pid() {   # <port> <pid> [ss flags, default UDP]
     have ss || return 1
-    ss -lunp 2>/dev/null | awk -v port="$_port" -v pid="$_pid" '
+    ss "${3:--lunp}" 2>/dev/null | awk -v port="$1" -v pid="$2" '
             $0 ~ (":" port "([[:space:]]|$)") && $0 ~ ("pid=" pid "([,)]|$)") { found=1 }
             END { exit(found ? 0 : 1) }'
 }
@@ -1789,11 +2584,41 @@ service_healthy() {
     _main_pid="${_main_pid%%[!0-9]*}"
     case "$_main_pid" in ""|0|*[!0-9]*) return 1 ;; esac
     kill -0 "$_main_pid" 2>/dev/null || return 1
-    socket_owned_by_pid "$WG_PORT" "$_main_pid"
+    if ingress_active; then
+        # The kernel holds the WireGuard port; the core holds the transparent listener.
+        socket_owned_by_pid "$INGRESS_PORT" "$_main_pid" -ltnp && socket_listening "$WG_PORT"
+    else
+        socket_owned_by_pid "$WG_PORT" "$_main_pid"
+    fi
 }
 
 restart_service() {
     [ -f "$CONFIG" ] || [ -f "$POOL_DIR/99-overlay.json" ] || return 0   # nothing to run yet
+    ingress_retry
+    _restart_healthy && return 0
+    # A core that cannot come up on the kernel path still serves the tunnel
+    # through its own WireGuard: mark the path as failed (ingress_up then falls
+    # back) and try once more.
+    { ingress_wanted && [ -d "$INGRESS_RUN" ]; } || { err "health check: $(health_why)"; return 1; }
+    echo 3 > "$INGRESS_FAILS" 2>/dev/null || return 1
+    if _restart_healthy; then
+        c_ylw "Kernel WireGuard ingress did not come up; $(engine_label)'s own WireGuard serves the tunnel (Check status says why)."
+        return 0
+    fi
+    ingress_retry   # it was not the kernel path: a restored configuration tries it again
+    err "health check: $(health_why)"
+    return 1
+}
+
+# What the health check saw, for the error a failed start ends with.
+health_why() {
+    _hw_unit="$(systemctl show -p ActiveState -p MainPID "$SERVICE_NAME" 2>/dev/null | tr '\n' ' ')"
+    _hw_port="$(ss -lunp 2>/dev/null | awk -v p=":$WG_PORT" 'index($0, p) { $1 = $1; print }' | head -n 2 | paste -sd '|' -)"
+    if ingress_active; then _hw_ki=on; else _hw_ki=off; fi
+    echo "${_hw_unit}UDP $WG_PORT: ${_hw_port:-no listener}; kernel ingress $_hw_ki"
+}
+
+_restart_healthy() {
     systemctl restart "$SERVICE_NAME" 2>/dev/null || systemctl start "$SERVICE_NAME" 2>/dev/null || return 1
     _i=0
     _stable=0
@@ -1806,15 +2631,7 @@ restart_service() {
         fi
         _i=$((_i + 1)); sleep 0.25 2>/dev/null || sleep 1
     done
-    err "health check: $(health_why)"
     return 1
-}
-
-# What the health check saw, for the error a failed start ends with.
-health_why() {
-    _hw_unit="$(systemctl show -p ActiveState -p MainPID "$SERVICE_NAME" 2>/dev/null | tr '\n' ' ')"
-    _hw_port="$(ss -lunp 2>/dev/null | awk -v p=":$WG_PORT" 'index($0, p) { $1 = $1; print }' | head -n 2 | paste -sd '|' -)"
-    echo "${_hw_unit}UDP $WG_PORT: ${_hw_port:-no listener}"
 }
 
 restart_if_previously_active() {
@@ -1859,18 +2676,9 @@ cmd_set() {
     esac
     # validate up front so a bad value is never persisted to settings.env
     case "$key" in
-        port)
-            case "$val" in ""|*[!0-9]*) fatal "port must be a number (1-65535)";; esac
-            { [ "$val" -ge 1 ] && [ "$val" -le 65535 ]; } || fatal "port out of range (1-65535)"
-            WG_PORT="$val" ;;
-        mtu)
-            case "$val" in ""|*[!0-9]*) fatal "mtu must be a number";; esac
-            { [ "$val" -ge 576 ] && [ "$val" -le 1500 ]; } || fatal "mtu out of range (576-1500)"
-            WG_MTU="$val" ;;
-        keepalive)
-            case "$val" in *[!0-9]*) fatal "keepalive must be a number 0-65535";; esac
-            { [ "${#val}" -le 5 ] && [ "${val:-0}" -le 65535 ]; } || fatal "keepalive must be a number 0-65535"
-            WG_KEEPALIVE="${val:-0}" ;;
+        port) _in_range "$val" 1 65535 || fatal "port must be a number 1-65535"; WG_PORT="$val" ;;
+        mtu) _in_range "$val" 576 1500 || fatal "mtu must be a number 576-1500"; WG_MTU="$val" ;;
+        keepalive) _in_range "${val:-0}" 0 65535 || fatal "keepalive must be a number 0-65535"; WG_KEEPALIVE="${val:-0}" ;;
         dns)
             val="$(printf '%s' "$val" | tr -d ' ')"            # comma-separated, no spaces
             [ -z "$val" ] && val="8.8.8.8"                      # empty -> reset to default
@@ -1889,7 +2697,11 @@ PYEOF
             INNER_DNS="$val" ;;
         loglevel)
             case "$val" in debug|info|warning|error|none) LOGLEVEL="$val" ;; *) fatal "loglevel must be debug|info|warning|error|none";; esac ;;
-        *) fatal "unknown setting '$key' (port|mtu|dns|keepalive|loglevel|ping)" ;;
+        ingress)
+            case "$val" in kernel|userspace) INGRESS="$val" ;; *) fatal "ingress must be kernel|userspace" ;; esac ;;
+        lan-route)
+            case "$val" in on|off) LAN_ROUTE="$val" ;; *) fatal "lan-route must be on|off" ;; esac ;;
+        *) fatal "unknown setting '$key'" ;;
     esac
     save_settings
     if [ -f "$OUTBOUND_LINK" ] || [ -f "$POOL_SRC" ] || [ -s "$AWG_SELECTED" ]; then
@@ -1898,6 +2710,15 @@ PYEOF
         [ "$_cmd_owned" = 1 ] && txn_commit
         c_grn "Updated $key and reloaded."
         case "$key" in port|mtu|dns) echo; c_ylw "Update your UniFi VPN Client to match:"; cmd_wg_config ;; esac
+        if [ "$key" = ingress ] && systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
+            if ingress_active; then c_grn "Kernel WireGuard ingress is active."
+            elif [ -s "$INGRESS_ERROR" ]; then
+                c_ylw "Kernel setup failed ($(cat "$INGRESS_ERROR")); $(engine_label)'s own WireGuard is serving the tunnel."
+            elif [ "$val" = kernel ]; then
+                c_ylw "Kernel WireGuard is not in use: it needs an Xray or sing-box node, the ip, wg and"
+                c_ylw "iptables tools, WireGuard listening on 127.0.0.1, and IPv4 tunnel addresses."
+            fi
+        fi
     else
         [ "$_cmd_owned" = 1 ] && txn_commit
         c_grn "Updated $key (will apply when you import a link)."
@@ -1938,22 +2759,10 @@ cmd_update() {
         UPDATE_BACKUP=""
         fatal "core update failed; previous binaries/assets restored"
     fi
-    if ! ( write_service ); then
-        _restore_update_backup "$_backup" || fatal "service regeneration failed and core rollback was incomplete"
-        UPDATE_BACKUP=""
-        ( write_service ) 2>/dev/null || true
-        if [ "$_update_was_active" = 1 ]; then systemctl restart "$SERVICE_NAME" 2>/dev/null || true
-        else systemctl stop "$SERVICE_NAME" 2>/dev/null || true; fi
-        fatal "service regeneration failed; previous binaries/assets restored"
-    fi
-    if [ "$_update_was_active" = 1 ] && ! restart_service; then
-        _restore_update_backup "$_backup" || fatal "updated core failed and binary rollback was incomplete"
-        UPDATE_BACKUP=""
-        ( write_service ) || true
-        if [ "$_update_was_active" = 1 ]; then systemctl restart "$SERVICE_NAME" 2>/dev/null || true
-        else systemctl stop "$SERVICE_NAME" 2>/dev/null || true; fi
-        fatal "updated core failed runtime health checks; rolled back"
-    fi
+    # From here on_exit also rewrites the unit and restores the service's state.
+    ( write_service ) || fatal "service regeneration failed; rolling back to the previous binaries/assets"
+    [ "$_update_was_active" = 0 ] || restart_service \
+        || fatal "updated core failed runtime health checks; rolling back"
     UPDATE_BACKUP=""
     if [ "$_update_was_active" = 1 ]; then c_grn "Updated and running."
     else c_grn "Updated. Service remains stopped."; fi
@@ -1989,23 +2798,21 @@ cmd_geo_update() {
         else
             : > "$_backup/$f.absent"
         fi
-        GEO_BACKUP="$_backup"
         info "downloading $f ..."
-        download_to "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/download/${_tag}/$f" "$BIN_DIR/$f.new" 209715200 \
-            || { rm -f "$BIN_DIR/$f.new"; _restore_update_backup "$_backup" geoip.dat geosite.dat || fatal "download failed and geo rollback was incomplete"; GEO_BACKUP=""; fatal "failed to fetch $f"; }
-        _want="$(github_asset_digest Loyalsoldier/v2ray-rules-dat "$_tag" "$f" 2>/dev/null)" \
-            || { rm -f "$BIN_DIR/$f.new"; _restore_update_backup "$_backup" geoip.dat geosite.dat || fatal "digest lookup failed and geo rollback was incomplete"; GEO_BACKUP=""; fatal "could not obtain digest for $f"; }
-        verify_sha256 "$BIN_DIR/$f.new" "$_want" \
-            || { rm -f "$BIN_DIR/$f.new"; _restore_update_backup "$_backup" geoip.dat geosite.dat || fatal "checksum failed and geo rollback was incomplete"; GEO_BACKUP=""; fatal "checksum failed for $f"; }
+        # A file that fails here was never installed: the running service keeps
+        # the restored files and is not restarted.
+        { download_to "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/download/${_tag}/$f" "$BIN_DIR/$f.new" 209715200 \
+            && _want="$(github_asset_digest Loyalsoldier/v2ray-rules-dat "$_tag" "$f" 2>/dev/null)" \
+            && verify_sha256 "$BIN_DIR/$f.new" "$_want"; } || {
+            rm -f "$BIN_DIR/$f.new"
+            _restore_update_backup "$_backup" geoip.dat geosite.dat || fatal "could not fetch or verify $f, and the geo rollback was incomplete"
+            GEO_BACKUP=""
+            fatal "could not fetch or verify $f; the previous geo files are kept"; }
         # The core reads them as the service account; downloads are private (umask 077).
         { chmod 644 "$BIN_DIR/$f.new" && mv -f "$BIN_DIR/$f.new" "$BIN_DIR/$f"; } || fatal "could not install $f"
+        GEO_BACKUP="$_backup"   # on_exit restores the files and the service from here
     done
-    if [ "$_geo_was_active" = 1 ] && ! restart_service; then
-        _restore_update_backup "$_backup" geoip.dat geosite.dat || fatal "geo runtime check failed and rollback was incomplete"
-        GEO_BACKUP=""
-        systemctl restart "$SERVICE_NAME" 2>/dev/null || true
-        fatal "geo update failed runtime health checks; rolled back"
-    fi
+    [ "$_geo_was_active" = 0 ] || restart_service || fatal "geo update failed runtime health checks; rolling back"
     GEO_BACKUP=""
     if [ "$_geo_was_active" = 1 ]; then c_grn "Geo files updated and service restarted."
     else c_grn "Geo files updated. Service remains stopped."; fi
@@ -2104,14 +2911,6 @@ self_update() {   # <seconds>
     return 1
 }
 
-# 0 when a live process holds the CLI lock.
-lock_busy() {
-    [ -d "$LOCK_DIR" ] || return 1
-    _lb="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
-    case "$_lb" in ""|*[!0-9]*) return 0 ;; esac
-    kill -0 "$_lb" 2>/dev/null
-}
-
 # The daily timer's run (when AUTO_UPDATE=on): proxy-unifi, 24 h after a
 # version passed its tests, then the cores; each does nothing when current.
 # The journal keeps the whole run, AU_LAST its result for 'Check status'.
@@ -2163,6 +2962,12 @@ menu_updates() {
     return 0
 }
 
+menu_bench() {
+    printf 'Seconds per test [10]: '; read -r _mb_secs || true
+    printf 'Download URL [Enter = Cloudflare speed test]: '; read -r _mb_url || true
+    cmd_bench "${_mb_secs:-10}" "${_mb_url:-}"
+}
+
 # Print 'host<TAB>port' for the current link using the engine-appropriate generator.
 _server_hp() {
     if [ "$(current_engine)" = "awg" ]; then
@@ -2199,11 +3004,8 @@ _compute_server() {
         return
     fi
     if [ "$(current_engine)" = "awg" ]; then
-        _awg_path="$(awg_selected_profile)" || { printf 'AmneziaWG (selected profile missing)'; return; }
-        hp="$(py "$MKAWG" server --file "$_awg_path" 2>/dev/null)" \
-            || { printf 'AmneziaWG (invalid selected profile)'; return; }
-        _host="${hp%%"$TAB"*}"; _port="${hp#*"$TAB"}"
-        printf 'AWG %s' "$(format_endpoint "$_host" "$_port")"
+        hp="$(_server_hp)" || { printf 'AmneziaWG (selected profile missing or invalid)'; return; }
+        printf 'AWG %s' "$(format_endpoint "${hp%%"$TAB"*}" "${hp#*"$TAB"}")"
         return
     fi
     [ -f "$OUTBOUND_LINK" ] || { printf '(none imported)'; return; }
@@ -2215,7 +3017,7 @@ _compute_server() {
 }
 
 # --------------------------------------------------------------------------
-# Connectivity test (`proxy ping`)
+# Connectivity test (menu: Ping test)
 # --------------------------------------------------------------------------
 _ms_from_seconds() {
     LC_ALL=C awk -v seconds="${1:-0}" 'BEGIN { printf "%.0f", seconds * 1000 }' 2>/dev/null || echo "?"
@@ -2240,9 +3042,14 @@ _probe_fail() {   # <message>
     _ping_cleanup
 }
 
-ping_proxy() {   # $1 = get|head
-    have curl || { err "curl is required for proxy HTTP latency tests"; return 1; }
-    _m="$1"; _e="$(current_engine)"
+# Start a throwaway core that exposes the active outbound on a free loopback
+# SOCKS port, under the service account and the safe validator's limits. Sets
+# _port, _proxy_scheme, _pid and _cfg; the caller stops it with _ping_cleanup.
+# $1 = safeexec time budget (seconds), $2 = resident-memory limit (MB); for a
+# node other than the active one, $3 = its engine (xray, singbox or xraypool)
+# and $4 = its link or profile file.
+_probe_start() {
+    _probe_budget="$1"; _probe_mem="$2"; _e="${3:-$(current_engine)}"; _src="${4:-}"
     _proxy_scheme="socks5h"
     _port="$(_free_port)"
     ensure_run_dir
@@ -2251,8 +3058,8 @@ ping_proxy() {   # $1 = get|head
         # balancer/pool: expose the provider's outbounds through a local SOCKS
         # inbound so we measure latency through the same balancer xray uses live.
         [ -x "$XRAY" ] || { err "xray binary not installed"; _ping_cleanup; return 1; }
-        [ -f "$POOL_SRC" ] || { err "no pool profile on disk"; _ping_cleanup; return 1; }
-        py "$MKJSON" socksconfig --profile "$POOL_SRC" --socks-port "$_port" > "$_cfg" 2>"$_cfg.err" \
+        [ -f "${_src:-$POOL_SRC}" ] || { err "no pool profile on disk"; _ping_cleanup; return 1; }
+        py "$MKJSON" socksconfig --profile "${_src:-$POOL_SRC}" --socks-port "$_port" > "$_cfg" 2>"$_cfg.err" \
             || { _probe_fail "could not build test config"; return 1; }
         set -- "$XRAY" run -config "$_cfg" -format json
     elif [ "$_e" = "awg" ]; then
@@ -2268,19 +3075,22 @@ ping_proxy() {   # $1 = get|head
         set -- "$ABIN" run -c "$_cfg"
     elif [ "$_e" = "singbox" ]; then
         [ -x "$SBIN" ] || { err "sing-box not installed"; _ping_cleanup; return 1; }
-        py "$MKSB" --link-file "$OUTBOUND_LINK" --socks-port "$_port" > "$_cfg" 2>"$_cfg.err" \
+        py "$MKSB" --link-file "${_src:-$OUTBOUND_LINK}" --socks-port "$_port" > "$_cfg" 2>"$_cfg.err" \
             || { _probe_fail "could not build test config"; return 1; }
         set -- "$SBIN" run -c "$_cfg"
     else
         [ -x "$XRAY" ] || { err "xray binary not installed"; _ping_cleanup; return 1; }
-        py "$MKXRAY" --link-file "$OUTBOUND_LINK" --socks-port "$_port" > "$_cfg" 2>"$_cfg.err" \
+        py "$MKXRAY" --link-file "${_src:-$OUTBOUND_LINK}" --socks-port "$_port" > "$_cfg" 2>"$_cfg.err" \
             || { _probe_fail "could not build test config"; return 1; }
         set -- "$XRAY" run -config "$_cfg" -format json
     fi
     ensure_service_user
     chown root:"$SERVICE_GROUP" "$RUN_DIR" "$_cfg"; chmod 750 "$RUN_DIR"; chmod 640 "$_cfg"
-    _ping_budget=$((PING_TIMEOUT + 15))
-    py "$SAFEEXEC" --user "$SERVICE_USER" --timeout "$_ping_budget" --memory-mb 256 --fsize-mb 16 -- "$@" >/dev/null 2>&1 &
+    # A plain command, not the py() function: backgrounding a function forks a
+    # subshell, and killing that subshell would orphan safeexec and the core.
+    _pybin="$(py_bin)" || { err "python3 is required"; _ping_cleanup; return 1; }
+    PYTHONUTF8=1 PYTHONIOENCODING=utf-8 "$_pybin" "$SAFEEXEC" --user "$SERVICE_USER" \
+        --timeout "$_probe_budget" --memory-mb "$_probe_mem" --fsize-mb 16 -- "$@" >/dev/null 2>&1 &
     _pid=$!; BG_PID="$_pid"
     # wait (max ~4.5s) for the SOCKS listener to come up
     _i=0
@@ -2293,25 +3103,51 @@ ping_proxy() {   # $1 = get|head
         err "temporary proxy listener did not start"
         return 1
     fi
+}
+
+ping_proxy() {   # $1 = get|head
+    have curl || { err "curl is required for proxy HTTP latency tests"; return 1; }
+    _m="$1"
     if [ "$_m" = "head" ]; then _label="via proxy (HEAD)"; set -- -I; else _label="via proxy (GET)"; set -- -X GET; fi
+    _wgif="$(unifi_client_if)"
+    if [ -n "$_wgif" ] && service_healthy; then
+        # The live path: the gateway's UniFi VPN client into the running core,
+        # whose balancer already knows which nodes answer.
+        _via="live tunnel $_wgif"
+        set -- "$@" -4 --noproxy '*' --interface "$_wgif"
+    else
+        _via="test core"
+        _probe_start "$((PING_TIMEOUT + 15))" 256 || return 1
+        set -- "$@" --proxy "${_proxy_scheme}://127.0.0.1:${_port}"
+    fi
+    _http_probe "$@" "$PING_URL"
+    _ping_cleanup
+    if [ "$_rc" = 28 ]; then c_red "${_label}: timeout (>${PING_TIMEOUT}s, ${_via})"; return 1; fi
+    if [ "$_rc" != 0 ]; then c_red "${_label}: failed (${_via}): ${_why}"; return 1; fi
+    case "$_code" in
+        204|200) c_grn "${_label}: ${_ms} ms  (HTTP ${_code}, ${_via})" ;;
+        *)       c_ylw "${_label}: ${_ms} ms  (HTTP ${_code}, ${_via})" ;;
+    esac
+}
+
+# Run curl for a probe (arguments: curl's, ending with the URL). Sets _rc, and
+# _code and _ms on success or _why (curl's error, or the timeout) on failure.
+_http_probe() {
     # LC_ALL=C so curl prints time_total with a '.' decimal regardless of locale
     # Proxy variables or a .curlrc would route the check around the node under test.
     _out="$(LC_ALL=C env -u http_proxy -u HTTP_PROXY -u https_proxy -u HTTPS_PROXY -u all_proxy \
              -u ALL_PROXY -u no_proxy -u NO_PROXY curl -q -sS -o /dev/null -w '%{http_code} %{time_total}\n' \
-             --max-time "$PING_TIMEOUT" "$@" --proxy "${_proxy_scheme}://127.0.0.1:${_port}" "$PING_URL" 2>&1)" \
-             && _rc=0 || _rc=$?
-    _ping_cleanup
-    if [ "$_rc" = 28 ]; then c_red "${_label}: timeout (>${PING_TIMEOUT}s)"; return 1; fi
-    if [ "$_rc" != 0 ]; then
+             --max-time "$PING_TIMEOUT" "$@" 2>&1)" && _rc=0 || _rc=$?
+    _code=""; _ms=""; _why=""
+    if [ "$_rc" = 0 ]; then
+        _out="$(printf '%s\n' "$_out" | tail -n 1)"
+        _code="${_out%% *}"; _ms="$(_ms_from_seconds "${_out##* }")"
+    elif [ "$_rc" = 28 ]; then
+        _why="timeout (>${PING_TIMEOUT}s)"
+    else
         _why="$(printf '%s\n' "$_out" | sed -n 's/^curl: ([0-9]*) //p' | head -n 1)"
-        c_red "${_label}: failed: ${_why:-curl exit $_rc}"; return 1
+        _why="${_why:-curl exit $_rc}"
     fi
-    _out="$(printf '%s\n' "$_out" | tail -n 1)"
-    _code="${_out%% *}"; _ms="$(_ms_from_seconds "${_out##* }")"
-    case "$_code" in
-        204|200) c_grn "${_label}: ${_ms} ms  (HTTP ${_code})" ;;
-        *)       c_ylw "${_label}: ${_ms} ms  (HTTP ${_code})" ;;
-    esac
 }
 
 # host<TAB>port of the server to probe directly: the link's server, or (in pool
@@ -2329,7 +3165,7 @@ ping_tcp() {
     _h="${_hp%%"$TAB"*}"; _p="${_hp#*"$TAB"}"
     [ -n "$_h" ] || { err "could not parse server from link"; return 1; }
     ensure_service_user
-    if have python3; then _ping_python=python3; else _ping_python=python; fi
+    _ping_python="$(py_bin)"
     _ms="$(py "$SAFEEXEC" --user "$SERVICE_USER" --timeout "$((PING_TIMEOUT + 5))" \
         --memory-mb 128 --fsize-mb 1 -- "$_ping_python" - "$_h" "$_p" "$PING_TIMEOUT" <<'PYEOF'
 import socket, time, sys
@@ -2365,15 +3201,20 @@ ping_icmp() {
     if [ -n "$_ms" ]; then c_grn "ICMP ${_h}: ${_ms} ms"; else c_red "ICMP ${_h}: no reply (host may block ICMP)"; fi
 }
 
+# pool mode keeps its config in $POOL_DIR (no single link file) and AWG keeps a
+# selected profile; a plain link keeps $OUTBOUND_LINK. Any of them is testable.
+_require_outbound() {
+    if [ -f "$OUTBOUND_LINK" ] || [ "$(current_engine)" = "xraypool" ] \
+        || [ "$(current_engine)" = "awg" ]; then
+        return 0
+    fi
+    c_ylw "No proxy/VPN imported yet. Add a link, subscription, JSON profile, or AmneziaWG profile first."
+    return 1
+}
+
 cmd_ping() {
     load_settings
-    # pool mode keeps its config in $POOL_DIR (no single link file); a plain
-    # link keeps $OUTBOUND_LINK. Either is pingable.
-    if [ ! -f "$OUTBOUND_LINK" ] && [ "$(current_engine)" != "xraypool" ] \
-        && [ "$(current_engine)" != "awg" ]; then
-        c_ylw "No proxy/VPN imported yet. Add a link, subscription, JSON profile, or AmneziaWG profile first."
-        return 1
-    fi
+    _require_outbound || return 1
     case "$PING_MODE" in
         get)  ping_proxy get ;;
         head) ping_proxy head ;;
@@ -2381,6 +3222,242 @@ cmd_ping() {
         icmp) ping_icmp ;;
         *) fatal "unknown ping protocol '$PING_MODE' (get|head|tcp|icmp)" ;;
     esac
+}
+
+# --------------------------------------------------------------------------
+# Throughput benchmark: the WAN alone, the active outbound alone through a
+# throwaway SOCKS core (no WireGuard), and the full tunnel through the gateway's
+# own UniFi VPN client. Comparing them shows which hop limits the tunnel.
+# --------------------------------------------------------------------------
+# Cloudflare's anycast speed endpoint serves at most 99 MB per request.
+BENCH_URL="https://speed.cloudflare.com/__down?bytes=99000000"
+BENCH_STREAMS=4
+
+# Why a bench line got no data: the target's own refusal, else <fallback hint>.
+_bench_refusal() {   # <HTTP status or -> <fallback hint>
+    case "$1" in
+        429) echo "the target answered HTTP 429: rate-limited; try again later or pass another URL" ;;
+        [0-9][0-9][0-9]) echo "the target answered HTTP $1" ;;
+        *) echo "$2" ;;
+    esac
+}
+
+# _bench_run <seconds> <url> [proxy URL] [probe pid] [interface] [core pid]
+# downloads through the proxy or interface, if given, and prints "<Mbit/s>
+# <gateway CPU busy %> <core CPU % of one core>". The sampled core is the
+# process group of the probe pid's descendant (its own session after
+# safeexec's setsid), or the process group of the given core pid.
+_bench_run() {
+    py - "$1" "$2" "${3:-}" "${4:-0}" "$BENCH_STREAMS" "${5:-}" "${6:-0}" <<'PYEOF'
+import os, subprocess, sys, threading, time
+
+seconds, url, proxy = float(sys.argv[1]), sys.argv[2], sys.argv[3]
+parent, streams = int(sys.argv[4]), int(sys.argv[5])
+interface, core_pid = sys.argv[6], int(sys.argv[7])
+
+def processes():
+    table = {}
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open("/proc/%s/stat" % entry, encoding="ascii") as stat:
+                fields = stat.read().rsplit(")", 1)[1].split()
+            # ppid, pgrp, utime + stime
+            table[int(entry)] = (int(fields[1]), int(fields[2]),
+                                 int(fields[11]) + int(fields[12]))
+        except (OSError, ValueError, IndexError):
+            pass
+    return table
+
+def core_group():
+    table, frontier = processes(), [parent] if parent else []
+    while frontier:
+        current = frontier.pop()
+        for pid, (ppid, pgrp, _ticks) in table.items():
+            if ppid == current:
+                if pgrp == pid:
+                    return pid
+                frontier.append(pid)
+    return 0
+
+def group_ticks(group):
+    if not group:
+        return 0
+    return sum(ticks for _ppid, pgrp, ticks in processes().values() if pgrp == group)
+
+def system_cpu():
+    with open("/proc/stat", encoding="ascii") as stat:
+        values = [int(x) for x in stat.readline().split()[1:]]
+    return sum(values), values[3] + (values[4] if len(values) > 4 else 0)
+
+moved = [[0, 0.0] for _ in range(streams)]      # bytes, seconds spent receiving
+refused = []                                    # HTTP status of a refused request
+
+# Measure exactly the path asked for: curl would otherwise honor proxy and
+# no-proxy settings from the environment, even over an explicit --proxy.
+env = {key: value for key, value in os.environ.items()
+       if key.lower() not in ("http_proxy", "https_proxy", "all_proxy", "no_proxy")}
+env["LC_ALL"] = "C"
+
+def stream(slot, deadline):
+    while True:
+        left = deadline - time.monotonic()
+        if left < 1:
+            return
+        command = ["curl", "-sS", "-o", "/dev/null", "--max-time", "%.1f" % left, "-w",
+                   "%{http_code} %{size_download} %{time_total} %{time_starttransfer}"]
+        if proxy:
+            command += ["--proxy", proxy]
+        if interface:
+            command += ["-4", "--interface", interface]
+        fields = subprocess.run(command + [url], stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, universal_newlines=True,
+                                env=env).stdout.split()
+        if len(fields) != 4 or not fields[0].startswith("2") or int(fields[1]) <= 0:
+            if fields and fields[0] not in ("000", "") and not fields[0].startswith("2"):
+                refused.append(fields[0])
+            return
+        moved[slot][0] += int(fields[1])
+        # Count time spent receiving, not each request's connect/TLS setup.
+        moved[slot][1] += max(float(fields[2]) - float(fields[3]), 0.001)
+
+try:
+    group = os.getpgid(core_pid) if core_pid else core_group()
+except OSError:
+    group = 0
+total_before, idle_before = system_cpu()
+ticks_before = group_ticks(group)
+started = time.monotonic()
+workers = [threading.Thread(target=stream, args=(slot, started + seconds))
+           for slot in range(streams)]
+for worker in workers:
+    worker.start()
+for worker in workers:
+    worker.join()
+elapsed = max(time.monotonic() - started, 0.001)
+total_after, idle_after = system_cpu()
+all_ticks = total_after - total_before
+busy = 100.0 * (1 - (idle_after - idle_before) / all_ticks) if all_ticks else 0.0
+core = 100.0 * (group_ticks(group) - ticks_before) / os.sysconf("SC_CLK_TCK") / elapsed
+mbit = sum(size / spent for size, spent in moved if spent) * 8 / 1e6
+print("%.1f %.0f %.0f %s" % (mbit, busy, core, refused[0] if refused else "-"))
+PYEOF
+}
+
+# The UniFi VPN client interface that dials this core, if one is up.
+unifi_client_if() {
+    have wg || return 0
+    _uc_pub="$(cat "$WG_DIR/wg_public.key" 2>/dev/null)" || return 0
+    wg show all peers 2>/dev/null | awk -v pub="$_uc_pub" '$2 == pub { print $1; exit }'
+}
+
+# Wait for a reply through <interface>: after a core restart the UniFi client
+# needs up to ~15 s to handshake with the new WireGuard server.
+_tunnel_ready() {
+    _tr=0
+    while [ "$_tr" -lt 8 ]; do
+        curl -4so /dev/null --noproxy '*' --max-time 3 --interface "$1" "$PING_URL" 2>/dev/null && return 0
+        _tr=$((_tr + 1))
+    done
+    return 1
+}
+
+cmd_bench() {   # [seconds] [url]
+    need_root
+    have curl || fatal "curl is required for the benchmark"
+    _require_outbound || return 1
+    _ncpu="$(cpu_count)"
+    # safeexec allows the probe core at most 300 CPU-seconds, which a core
+    # busy on every CPU spends ncpu times faster than wall time.
+    _max=$((300 / _ncpu - 10)); [ "$_max" -le 60 ] || _max=60; [ "$_max" -ge 5 ] || _max=5
+    _secs="${1:-10}"; _url="${2:-$BENCH_URL}"
+    _in_range "$_secs" 5 "$_max" || fatal "bench duration must be 5-$_max seconds on this gateway"
+    case "$_url" in http://*|https://*) : ;; *) fatal "bench URL must start with http:// or https://" ;; esac
+    case "$_url" in *[[:space:]]*|*[[:cntrl:]]*) fatal "bench URL must not contain spaces or control characters" ;; esac
+    _quota="$(sed -n 's/^CPUQuota=//p' "$SERVICE_FILE" 2>/dev/null)"
+    _procs="$(sed -n 's/^Environment=GOMAXPROCS=//p' "$SERVICE_FILE" 2>/dev/null)"
+    if ingress_active; then _ingress="kernel WireGuard"; else _ingress="$(engine_label) WireGuard (userspace)"; fi
+
+    c_bold "proxy-unifi bench: ${_secs}s per test, ${BENCH_STREAMS} parallel downloads"
+    echo "target:  $_url"
+    echo "gateway: ${_ncpu} CPU cores; tunnel core: ${_procs:-default} Go threads${_quota:+, CPU quota $_quota}"
+    echo "ingress: $_ingress"
+    echo
+    printf '%-38s' "1. WAN direct (no proxy)"
+    _r="$(_bench_run "$_secs" "$_url")" || _r=""
+    read -r _wan _wan_busy _ _http <<EOF
+${_r:-0 0 0 -}
+EOF
+    if [ "$_wan" = "0.0" ] || [ "$_wan" = 0 ]; then c_red "failed ($(_bench_refusal "${_http:--}" "is the target reachable?"))"; return 1; fi
+    echo "$(c_grn "$_wan Mbit/s")   gateway CPU ${_wan_busy}%"
+
+    printf '%-38s' "2. Proxy outbound only (no WireGuard)"
+    # The probe core gets the service's Go settings and memory ceiling; safeexec's
+    # CPU-time limit equals its budget, so scale the budget with the core count.
+    _budget=$(( (_secs + 20) * _ncpu )); [ "$_budget" -le 300 ] || _budget=300
+    GOMAXPROCS="$(core_gomaxprocs)"; GOMEMLIMIT="$CORE_GOMEMLIMIT"
+    export GOMAXPROCS GOMEMLIMIT
+    _r=""
+    if _probe_start "$_budget" 512; then
+        _r="$(_bench_run "$_secs" "$_url" "${_proxy_scheme}://127.0.0.1:${_port}" "$_pid")" || _r=""
+        _ping_cleanup
+    fi
+    unset GOMAXPROCS GOMEMLIMIT
+    read -r _out _out_busy _core _http <<EOF
+${_r:-0 0 0 -}
+EOF
+    if [ "$_out" = "0.0" ] || [ "$_out" = 0 ]; then c_red "failed ($(_bench_refusal "${_http:--}" "see the ping test"))"; return 1; fi
+    echo "$(c_grn "$_out Mbit/s")   gateway CPU ${_out_busy}%, core CPU ${_core}% of $((_ncpu * 100))%"
+
+    # The real path: the gateway's own UniFi VPN client, both WireGuard ends,
+    # and the running core.
+    printf '%-38s' "3. Full tunnel (UniFi VPN client)"
+    _tun=""
+    _wgif="$(unifi_client_if)"
+    _main="$(systemctl show -p MainPID "$SERVICE_NAME" 2>/dev/null | sed -n 's/^MainPID=//p')"
+    if [ -z "$_wgif" ] || ! service_healthy; then
+        c_ylw "skipped (needs the running service and its UniFi VPN client)"
+    elif ! _tunnel_ready "$_wgif"; then
+        c_red "failed (no reply through $_wgif)"
+    else
+        _r="$(_bench_run "$_secs" "$_url" "" 0 "$_wgif" "${_main:-0}")" || _r=""
+        read -r _tun _tun_busy _tun_core _http <<EOF
+${_r:-0 0 0 -}
+EOF
+        if [ "$_tun" = "0.0" ] || [ "$_tun" = 0 ]; then
+            c_red "failed ($(_bench_refusal "${_http:--}" "through $_wgif"))"; _tun=""
+        else
+            echo "$(c_grn "$_tun Mbit/s")   gateway CPU ${_tun_busy}%, core CPU ${_tun_core}% of $((_ncpu * 100))%"
+        fi
+    fi
+
+    echo
+    if [ -n "$_tun" ]; then
+        if LC_ALL=C awk -v t="$_tun" -v o="$_out" 'BEGIN { exit !(t >= o * 0.85) }'; then
+            echo "Line 3 is close to line 2: the WireGuard hop is not the limit; the outbound is."
+        else
+            echo "Line 3 is well below line 2: the gateway's WireGuard-to-proxy hop is the limit."
+            case "$(current_engine)" in
+                awg) c_ylw "Kernel WireGuard ingress needs an Xray or sing-box node; AmneziaWG runs its own WireGuard." ;;
+                *) ingress_active || c_ylw "Kernel WireGuard ingress is not active (Check status says why)." ;;
+            esac
+        fi
+        echo "(Line 3 also decrypts the test downloads on the gateway; LAN devices may get a bit more.)"
+    else
+        echo "Now run a speed test on a LAN device routed through the UniFi VPN client:"
+        echo "  - close to line 2: the WireGuard hop is not the limit; the outbound is."
+        echo "  - well below line 2: the gateway's WireGuard-to-proxy hop is the limit."
+    fi
+    if [ "$_core" -ge $((_ncpu * 85)) ]; then
+        c_ylw "The core used nearly every CPU: the proxy protocol itself is CPU-bound here."
+    elif [ "$_out_busy" -ge 85 ]; then
+        c_ylw "The gateway's CPUs were saturated (core plus the test downloads), so line 2"
+        c_ylw "is a lower bound for the outbound."
+    elif LC_ALL=C awk -v o="$_out" -v w="$_wan" 'BEGIN { exit !(o < w * 0.6) }'; then
+        c_ylw "The core had CPU to spare, so the outbound is limited by the route, the server,"
+        c_ylw "or its transport (gRPC, for example, carries every connection over one TCP stream)."
+    fi
 }
 
 # --------------------------------------------------------------------------
@@ -2411,43 +3488,50 @@ print_menu() {
     ml "  0. Exit menu"
     printf '├%s┤\n' "$HR"
     ml "  1. Manage a single-server proxy link"
-    ml "  2. Manage a multi-server subscription"
+    ml "  2. Subscriptions"
+    ml "  3. Fallback pool"
     printf '├%s┤\n' "$HR"
-    ml "  3. Manage AmneziaWG profiles"
+    ml "  4. Manage AmneziaWG profiles"
     printf '├%s┤\n' "$HR"
-    ml "  4. Import an Xray JSON profile (from a file)"
-    ml "  5. Show current server & config"
+    ml "  5. Import an Xray JSON profile (from a file)"
+    ml "  6. Show current server & config"
     printf '├%s┤\n' "$HR"
-    ml "  6. Show UniFi WireGuard VPN Client config"
-    ml "  7. Regenerate WireGuard keys"
-    ml "  8. Change WireGuard settings"
+    ml "  7. Show UniFi WireGuard VPN Client config"
+    ml "  8. Regenerate WireGuard keys"
+    ml "  9. Change WireGuard settings"
     printf '├%s┤\n' "$HR"
-    ml "  9. Ping test"
-    ml " 10. Change test algorithm"
+    ml " 10. Ping test"
+    ml " 11. Change test algorithm"
     printf '├%s┤\n' "$HR"
-    ml " 11. Start"
-    ml " 12. Stop"
-    ml " 13. Restart"
-    ml " 14. Check status"
-    ml " 15. View logs"
+    ml " 12. Start"
+    ml " 13. Stop"
+    ml " 14. Restart"
+    ml " 15. Check status"
+    ml " 16. View logs"
     printf '├%s┤\n' "$HR"
-    ml " 16. Enable autostart"
-    ml " 17. Disable autostart"
+    ml " 17. Enable autostart"
+    ml " 18. Disable autostart"
     printf '├%s┤\n' "$HR"
-    ml " 18. Updates"
-    ml " 19. Uninstall"
+    ml " 19. Speed test"
+    ml " 20. Updates"
+    ml " 21. Uninstall"
     printf '└%s┘\n' "$HR"
     printf '\n'
     printf 'Service:    %s\n' "$svc_d"
     printf 'Autostart:  %s\n' "$auto_d"
     printf 'Listener:   udp %s (%s)\n' "$(wg_endpoint)" "$lst"
     printf 'Server:     %s\n' "$(current_server)"
+    if [ "$FALLBACK" = on ]; then
+        printf 'Fallback:   on, %s\n' "$(fallback_status --short)"
+    else
+        printf 'Fallback:   off\n'
+    fi
 }
 
 # State-aware service controls used by the menu (idempotent feedback).
 menu_start() {
     if systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then c_ylw "Service is already running."
-    elif systemctl start "$SERVICE_NAME" 2>/dev/null;          then c_grn "Service started."
+    elif cmd_start 2>/dev/null;                                  then c_grn "Service started."
     else c_red "Failed to start - is a link imported? Check 'View logs'."; fi
 }
 menu_stop() {
@@ -2456,28 +3540,17 @@ menu_stop() {
     else c_red "Failed to stop service."; fi
 }
 menu_restart() {
-    if systemctl restart "$SERVICE_NAME" 2>/dev/null; then c_grn "Service restarted."
+    if cmd_restart 2>/dev/null; then c_grn "Service restarted."
     else c_red "Failed to restart - is a link imported? Check 'View logs'."; fi
 }
-menu_enable() {
+menu_autostart() {   # enable|disable
     txn_begin
-    if ! systemctl is-enabled --quiet "$SERVICE_NAME" 2>/dev/null \
-        && ! systemctl enable "$SERVICE_NAME" >/dev/null 2>&1; then
-        fatal "failed to enable autostart (is the service installed?)"
-    fi
-    _save_autostart enabled || fatal "enabled service, but could not persist autostart marker"
+    if systemctl is-enabled --quiet "$SERVICE_NAME" 2>/dev/null; then _ma=enable; else _ma=disable; fi
+    [ "$_ma" = "$1" ] || systemctl "$1" "$SERVICE_NAME" >/dev/null 2>&1 \
+        || fatal "failed to $1 autostart (is the service installed?)"
+    _save_autostart "${1}d" || fatal "${1}d the service, but could not persist the autostart marker"
     txn_commit
-    c_grn "Autostart enabled."
-}
-menu_disable() {
-    txn_begin
-    if systemctl is-enabled --quiet "$SERVICE_NAME" 2>/dev/null \
-        && ! systemctl disable "$SERVICE_NAME" >/dev/null 2>&1; then
-        fatal "failed to disable autostart"
-    fi
-    _save_autostart disabled || fatal "disabled service, but could not persist autostart marker"
-    txn_commit
-    c_ylw "Autostart disabled (service keeps running until stopped)."
+    if [ "$1" = enable ]; then c_grn "Autostart enabled."; else c_ylw "Autostart disabled (service keeps running until stopped)."; fi
 }
 
 menu_set_ping() {
@@ -2505,13 +3578,14 @@ cmd_menu() {
     # Repair an interrupted transaction before displaying any persisted state,
     # but release the lock before waiting for the user's first selection.
     ( locked_call scratch_sweep ) || fatal "could not recover interrupted state"
+    ( locked_call sub_migrate ) || fatal "could not move the subscription to its new layout"
     ensure_run_dir                   # shared by the actions, removed when the menu exits
     _menu_version="$(cat "$VERSION_FILE" 2>/dev/null || true)"
     set +e
     while true; do
         clear 2>/dev/null || true
         print_menu
-        printf '\nPlease enter your selection [0-19]: '
+        printf '\nPlease enter your selection [0-21]: '
         read -r sel || exit 0
         echo
         # An update from elsewhere (the daily timer) replaced the helpers this
@@ -2521,30 +3595,33 @@ cmd_menu() {
         fi
         case "$sel" in
             0)  exit 0 ;;
-            1)  ( cleanup_traps; printf 'Paste proxy link (vless/vmess/trojan/ss/hysteria2/tuic): '; read -r _l || true
+            1)  ( cleanup_traps; fallback_confirm_manual || exit 0
+                  printf 'Paste proxy link (vless/vmess/trojan/ss/hysteria2/tuic): '; read -r _l || true
                   if [ -n "${_l:-}" ]; then locked_call cmd_import "$_l"; else c_ylw "No link entered."; fi ) ;;
             2)  ( cleanup_traps; menu_sub ) ;;
-            3)  ( cleanup_traps; menu_awg ) ;;
-            4)  ( cleanup_traps; menu_import_json ) ;;
-            5)  ( cleanup_traps; cmd_config ) ;;
-            6)  ( cleanup_traps; cmd_wg_config ) ;;
-            7)  ( cleanup_traps; printf 'Regenerate keys? This breaks the current UniFi VPN Client until you re-paste the new config. [y/N]: '
+            3)  ( cleanup_traps; menu_fallback ) ;;
+            4)  ( cleanup_traps; menu_awg ) ;;
+            5)  ( cleanup_traps; menu_import_json ) ;;
+            6)  ( cleanup_traps; cmd_config ) ;;
+            7)  ( cleanup_traps; cmd_wg_config ) ;;
+            8)  ( cleanup_traps; printf 'Regenerate keys? This breaks the current UniFi VPN Client until you re-paste the new config. [y/N]: '
                   read -r _c || true
                   if [ "${_c:-}" = "y" ]; then locked_call cmd_regen_keys; else c_ylw "Cancelled."; fi ) ;;
-            8)  ( cleanup_traps; menu_wg_settings ) ;;
-            9)  ( cleanup_traps; cmd_ping ) ;;
-            10) ( cleanup_traps; menu_set_ping ) ;;
-            11) ( cleanup_traps; locked_call menu_start ) ;;
-            12) ( cleanup_traps; locked_call menu_stop ) ;;
-            13) ( cleanup_traps; locked_call menu_restart ) ;;
-            14) ( cleanup_traps; cmd_status ) ;;
-            15) ( cleanup_traps; printf 'Lines to show [100]: '; read -r _n || true
+            9)  ( cleanup_traps; menu_wg_settings ) ;;
+            10) ( cleanup_traps; cmd_ping ) ;;
+            11) ( cleanup_traps; menu_set_ping ) ;;
+            12) ( cleanup_traps; locked_call menu_start ) ;;
+            13) ( cleanup_traps; locked_call menu_stop ) ;;
+            14) ( cleanup_traps; locked_call menu_restart ) ;;
+            15) ( cleanup_traps; cmd_status ) ;;
+            16) ( cleanup_traps; printf 'Lines to show [100]: '; read -r _n || true
                   case "${_n:-}" in ""|*[!0-9]*) _n=100 ;; esac
                   cmd_logs -n "$_n" --no-pager ) ;;
-            16) ( cleanup_traps; locked_call menu_enable ) ;;
-            17) ( cleanup_traps; locked_call menu_disable ) ;;
-            18) ( cleanup_traps; menu_updates ) || { [ $? != 10 ] || { c_grn "proxy-unifi was updated: run 'proxy' again."; exit 0; }; } ;;
-            19) printf 'Really uninstall the service + boot hook? [y/N]: '; read -r _c || true
+            17) ( cleanup_traps; locked_call menu_autostart enable ) ;;
+            18) ( cleanup_traps; locked_call menu_autostart disable ) ;;
+            19) ( cleanup_traps; menu_bench ) ;;
+            20) ( cleanup_traps; menu_updates ) || { [ $? != 10 ] || { c_grn "proxy-unifi was updated: run 'proxy' again."; exit 0; }; } ;;
+            21) printf 'Really uninstall the service + boot hook? [y/N]: '; read -r _c || true
                 if [ "${_c:-}" = "y" ]; then ( cleanup_traps; locked_call cmd_uninstall ); pause; exit 0; else c_ylw "Cancelled."; fi ;;
             *)  c_red "Invalid selection." ;;
         esac
@@ -2559,7 +3636,12 @@ menu_wg_settings() {
     echo "  1. Port            (current: $WG_PORT)"
     echo "  2. MTU             (current: $WG_MTU)"
     echo "  3. DNS resolvers   (current: $INNER_DNS)"
-    printf 'Please select a setting for modification [1-3]: '
+    echo "  4. Ingress         (current: $INGRESS)"
+    echo "  5. LAN route       (current: $LAN_ROUTE)"
+    echo "  6. Keepalive       (current: ${WG_KEEPALIVE}s)"
+    echo "  7. Log level       (current: $LOGLEVEL)"
+    [ "$(current_engine)" != awg ] || echo "     (4 and 5 take effect with Xray and sing-box nodes, not AmneziaWG.)"
+    printf 'Please select a setting for modification [1-7]: '
     read -r _w || true
     echo
     case "${_w:-}" in
@@ -2569,6 +3651,19 @@ menu_wg_settings() {
            if [ -n "${_v:-}" ]; then locked_call cmd_set mtu "$_v"; else c_ylw "Unchanged."; fi ;;
         3) printf 'Tunnel DNS (comma-separated, empty to reset to 8.8.8.8) [%s]: ' "$INNER_DNS"; read -r _v || true
            locked_call cmd_set dns "${_v:-}" ;;
+        4) echo "kernel:    the gateway's kernel WireGuard hands connections to the core (fast)."
+           echo "userspace: the core's own WireGuard (slower; the fallback if kernel setup fails)."
+           printf 'WireGuard ingress, kernel or userspace [%s]: ' "$INGRESS"; read -r _v || true
+           if [ -n "${_v:-}" ]; then locked_call cmd_set ingress "$_v"; else c_ylw "Unchanged."; fi ;;
+        5) echo "on:  Policy Table traffic to the VPN client is routed to the core without WireGuard"
+           echo "     (kernel ingress only; UniFi's firewall sees pu-lr0 as its egress interface)."
+           echo "off: that traffic is encrypted into the WireGuard tunnel as before."
+           printf 'LAN route, on or off [%s]: ' "$LAN_ROUTE"; read -r _v || true
+           if [ -n "${_v:-}" ]; then locked_call cmd_set lan-route "$_v"; else c_ylw "Unchanged."; fi ;;
+        6) printf 'Keepalive seconds the UniFi VPN client sends (0 = off) [%s]: ' "$WG_KEEPALIVE"; read -r _v || true
+           if [ -n "${_v:-}" ]; then locked_call cmd_set keepalive "$_v"; else c_ylw "Unchanged."; fi ;;
+        7) printf 'Core log level, debug|info|warning|error|none [%s]: ' "$LOGLEVEL"; read -r _v || true
+           if [ -n "${_v:-}" ]; then locked_call cmd_set loglevel "$_v"; else c_ylw "Unchanged."; fi ;;
         0|"") c_ylw "Cancelled." ;;
         *) c_red "invalid choice" ;;
     esac
@@ -2576,6 +3671,7 @@ menu_wg_settings() {
 
 # Import a full Xray JSON profile (balancer / auto-select pool) from a file path.
 menu_import_json() {
+    fallback_confirm_manual || return 0
     echo "Provide the Xray JSON profile. Place the file on the gateway (e.g. via"
     echo "scp) and enter its path, or paste the JSON and end with a line of just EOF."
     printf 'File path (blank to paste instead): '
@@ -2605,8 +3701,7 @@ awg_secure_dirs() {
 
 awg_resolve() {
     _awg_resolve_id="$1"
-    case "$_awg_resolve_id" in ????????-????-????-????-????????????) : ;; *) fatal "invalid profile id" ;; esac
-    case "$_awg_resolve_id" in *[!0-9a-f-]*) fatal "invalid profile id" ;; esac
+    _awg_valid_id "$_awg_resolve_id" || fatal "invalid profile id"
     if [ "${2:-}" = allow ]; then _awg_allow="--allow-invalid"; else _awg_allow=""; fi
     # shellcheck disable=SC2086 # optional fixed flag, never user-controlled.
     _awg_pick_row="$(PROXY_UNIFI_TERMINAL_SAFE_EMOJI=1 py "$MKAWG" pick \
@@ -2623,13 +3718,8 @@ awg_list() {
     if [ "$(current_engine)" = awg ]; then
         _awg_sel="$(cat "$AWG_SELECTED" 2>/dev/null || true)"
     fi
-    if [ -n "${1:-}" ]; then
-        PROXY_UNIFI_TERMINAL_SAFE_EMOJI=1 py "$MKAWG" render \
-            --dir "$AWG_PROFILES_DIR" --selected "$_awg_sel" --map-file "$1"
-    else
-        PROXY_UNIFI_TERMINAL_SAFE_EMOJI=1 py "$MKAWG" render \
-            --dir "$AWG_PROFILES_DIR" --selected "$_awg_sel"
-    fi
+    PROXY_UNIFI_TERMINAL_SAFE_EMOJI=1 py "$MKAWG" render \
+        --dir "$AWG_PROFILES_DIR" --selected "$_awg_sel" ${1:+--map-file "$1"}
 }
 
 awg_choose() {
@@ -2644,8 +3734,7 @@ awg_choose() {
     case "${_awg_index:-}" in ""|*[!0-9]*) c_ylw "Cancelled."; return 1 ;; esac
     AWG_CHOICE_ID="$(awk -v n="$_awg_index" 'NR == n { print; exit }' "$_awg_choose_map")"
     [ -n "$AWG_CHOICE_ID" ] || { c_red "No profile #$_awg_index."; return 1; }
-    if [ "$_awg_choose_mode" = allow ]; then awg_resolve "$AWG_CHOICE_ID" allow
-    else awg_resolve "$AWG_CHOICE_ID"; fi
+    awg_resolve "$AWG_CHOICE_ID" "$_awg_choose_mode"
 }
 
 awg_commit_new() {
@@ -2679,6 +3768,7 @@ awg_select() {
     # subscriptions and AWG profiles so the user can switch back later.
     rm -f "$OUTBOUND_LINK" "$SUB_SELECTED" "$SUB_SELECTED_META" 2>/dev/null || true
     rm -rf "$POOL_DIR" "$POOL_SRC" 2>/dev/null || true
+    fallback_detach
     save_settings
     restart_service || fatal "profile was valid, but the service failed its startup health check"
     txn_commit
@@ -2687,8 +3777,7 @@ awg_select() {
 
 awg_commit_edit() {
     _awg_id="$1"; _awg_draft="$2"; _awg_original_hash="$3"
-    case "$_awg_id" in ????????-????-????-????-????????????) : ;; *) fatal "invalid profile id" ;; esac
-    case "$_awg_id" in *[!0-9a-f-]*) fatal "invalid profile id" ;; esac
+    _awg_valid_id "$_awg_id" || fatal "invalid profile id"
     _awg_conf="$AWG_PROFILES_DIR/${_awg_id}.conf"
     if [ ! -f "$_awg_conf" ] || [ -L "$_awg_conf" ]; then
         fatal "profile no longer exists"
@@ -2852,7 +3941,9 @@ menu_awg() {
     case "${_awg_choice:-0}" in
         1) menu_awg_create ;;
         2) awg_list ;;
-        3) if awg_choose 'Profile number to select: '; then locked_call awg_select "$AWG_CHOICE_ID"; fi ;;
+        3) if fallback_confirm_manual && awg_choose 'Profile number to select: '; then
+               locked_call awg_select "$AWG_CHOICE_ID"
+           fi ;;
         4) menu_awg_edit ;;
         5) if awg_choose 'Profile number to rename: ' allow; then
                printf 'New display name: '; read -r _awg_name || true
@@ -2868,44 +3959,486 @@ menu_awg() {
     esac
 }
 
-# Interactive subscription submenu (wraps the cmd_sub actions).
-menu_sub() {
-    if [ -s "$SUB_URL_FILE" ]; then sub_status; echo; fi
-    echo "Subscription:"
-    echo "  1. Add or replace subscription URL"
-    echo "  2. List nodes"
-    echo "  3. Select node"
-    echo "  4. Refresh"
-    echo "  5. Set automatic refresh interval"
-    echo "  6. Set provider compatibility User-Agent"
-    echo "  7. Remove"
-    echo "  0. Back"
+# --------------------------------------------------------------------------
+# Fallback pool menu
+# --------------------------------------------------------------------------
+# Asked before a node is chosen by hand while the watchdog runs.
+fallback_confirm_manual() {
+    load_settings
+    [ "$FALLBACK" = on ] || return 0
+    printf 'Fallback is on; choosing a node yourself turns it off. Continue? [y/N]: '
+    read -r _fc || true
+    [ "${_fc:-}" = y ] && return 0
+    c_ylw "Cancelled."
+    return 1
+}
+
+fallback_timing_text() {
+    case "$FB_INTERVAL/$FB_DOWN/$FB_UP/$FB_TIMEOUT" in
+        10/3/3/5) _tn=fast ;; 20/3/5/5) _tn=balanced ;; 60/3/5/5) _tn=relaxed ;; *) _tn=custom ;;
+    esac
+    printf '%s (every %s s, offline after %s failed checks, online after %s good ones, %s s per check)' \
+        "$_tn" "$FB_INTERVAL" "$FB_DOWN" "$FB_UP" "$FB_TIMEOUT"
+}
+
+fallback_show() {   # [a draft pool: shown without the live pool's results]
+    if [ -n "${1:-}" ]; then set -- "$1" "$RUN_DIR/none" "$RUN_DIR/none"
+    else set -- "$FB_POOL" "$FB_STATE" "$FB_LAST"; fi
+    PROXY_UNIFI_TERMINAL_SAFE_EMOJI=1 py "$MKFALLBACK" show --pool "$1" --state "$2" --last "$3" \
+        --selected "$SUB_SELECTED_META" --subs-dir "$SUB_DIR" \
+        || c_red "The pool cannot be read; set up a new one with 1."
+}
+
+menu_fallback() {
+    load_settings
+    if [ "$FALLBACK" = on ]; then _fo="ON"; else _fo="off"; fi
+    if [ "$FB_RETURN" = on ]; then _fr="returns to higher priority"; else _fr="stays on the node it switched to"; fi
+    echo "Fallback: $_fo — $(fallback_timing_text), $_fr"
+    # Remove and reorder name positions in the pool shown; adding inserts into
+    # the pool as it is when saving. ponytail: a refresh that re-points pool
+    # nodes also changes this; the answer is then refused, never misapplied.
+    _pool_shown="$(pool_fp)"
+    fallback_show
+    echo
+    echo " 1. Set up a new pool (wizard)"
+    echo " 2. Add a node"
+    echo " 3. Remove a node"
+    echo " 4. Change priority order"
+    echo " 5. Timing"
+    echo " 6. Return to higher priority: $FB_RETURN"
+    echo " 7. Test all pool nodes now"
+    echo " 8. Turn fallback on/off"
+    echo " 0. Back"
     printf 'Choice: '
     read -r _s || true
     echo
     case "${_s:-0}" in
-        1) printf 'Subscription URL (https): '; read -r _u || true
-           if [ -n "${_u:-}" ]; then locked_call sub_add "$_u"; else c_ylw "Cancelled."; fi ;;
-        2) sub_list ;;
-        3) sub_show; echo; printf 'Node number to select: '; read -r _n || true
+        1) fallback_wizard ;;
+        2) fallback_menu_add ;;
+        3) SHOWN_POOL="$_pool_shown"
+           printf 'Position to remove: '; read -r _fp || true
+           if [ -n "${_fp:-}" ]; then locked_call fallback_remove "$_fp"; else c_ylw "Cancelled."; fi ;;
+        4) SHOWN_POOL="$_pool_shown"
+           printf 'New order (e.g. 2 1 3): '; read -r _fo || true
+           # shellcheck disable=SC2086 # each position is its own argument
+           if [ -z "${_fo:-}" ]; then c_ylw "Unchanged."
+           elif _fallback_positions_ok "$_fo"; then locked_call fallback_order $_fo; fi ;;
+        5) if fallback_ask_timing; then locked_call fallback_set_timing "$_ti" "$_td" "$_tu" "$_tt"; fi ;;
+        6) locked_call fallback_toggle_return ;;
+        7) fallback_test ;;
+        8) if [ "$FALLBACK" = on ]; then locked_call fallback_switch off; else fallback_turn_on; fi ;;
+        0|"") : ;;
+        *) c_red "invalid choice" ;;
+    esac
+}
+
+# Positions as typed ("2 1 3") are split into words unquoted: only digits and
+# spaces may pass, so nothing can expand to file names.
+_fallback_positions_ok() {
+    case "$1" in
+        *[!0-9\ ]*) c_red "Enter the positions as numbers separated by spaces, e.g. 2 1 3."; return 1 ;;
+    esac
+}
+
+# Ask for a number in a range until one is given; sets _fa.
+_fallback_ask() {   # <prompt> <min> <max> [default]
+    while :; do
+        printf '%s (%s-%s)%s: ' "$1" "$2" "$3" "${4:+ [$4]}"
+        read -r _fa || return 1
+        _fa="${_fa:-${4:-}}"
+        [ -n "$_fa" ] || return 1
+        if _in_range "$_fa" "$2" "$3"; then return 0; fi
+        c_red "Enter a number from $2 to $3."
+    done
+}
+
+# Choose timing; sets _ti _td _tu _tt (interval, offline after, online after, timeout).
+fallback_ask_timing() {
+    echo "Timing (when a node counts as offline and back online):"
+    echo " 1. Fast      check every 10 s, offline after 3 failed checks (~30 s), online after 3 good ones"
+    echo " 2. Balanced  check every 20 s, offline after 3 failed checks (~1 min), online after 5 good ones"
+    echo " 3. Relaxed   check every 60 s, offline after 3 failed checks (~3 min), online after 5 good ones"
+    echo " 4. Custom"
+    printf 'Choice [Enter = 2]: '
+    read -r _tc || true
+    _tt=5
+    case "${_tc:-2}" in
+        1) _ti=10; _td=3; _tu=3 ;;
+        2) _ti=20; _td=3; _tu=5 ;;
+        3) _ti=60; _td=3; _tu=5 ;;
+        4) _fallback_ask "Check every N seconds" 5 600 "$FB_INTERVAL" || return 1; _ti="$_fa"
+           _fallback_ask "Offline after N failed checks in a row" 1 20 "$FB_DOWN" || return 1; _td="$_fa"
+           _fallback_ask "Back online after N good checks in a row" 1 50 "$FB_UP" || return 1; _tu="$_fa"
+           _fallback_ask "Seconds per check" 2 30 "$FB_TIMEOUT" || return 1; _tt="$_fa" ;;
+        *) c_red "invalid choice"; return 1 ;;
+    esac
+}
+
+# Pick a node into a pool file; 1 when the user cancels. Sets _fid, _fn and
+# _node (the node's permanent id, as listed).
+fallback_pick_node() {   # <pool file> <position>
+    while :; do
+        sub_pick || return 1
+        _fid="$_id"
+        sub_show "$_fid" "$1"
+        printf 'Node number (Enter = cancel): '
+        read -r _fn || true
+        [ -n "${_fn:-}" ] || return 1
+        sub_shown_node "$_fid" "$_fn" || { c_red "Enter the number of a node in the list."; continue; }
+        if py "$MKFALLBACK" add --pool "$1" --sub "$_fid" --catalog "$RUN_DIR/shown-$_fid.json" \
+                --id "$_node" --position "$2"; then
+            return 0
+        fi
+    done
+}
+
+# Nothing is saved until the last answer; an empty answer cancels.
+fallback_wizard() {
+    sub_any || { c_ylw "Add a subscription first (main menu 2)."; return 0; }
+    ensure_run_dir
+    _draft="$RUN_DIR/fallback.draft"; rm -f "$_draft"
+    _fallback_ask "How many nodes in the pool?" 2 10 || { c_ylw "Cancelled; the pool is unchanged."; return 0; }
+    _cnt="$_fa"; _slot=1
+    while [ "$_slot" -le "$_cnt" ]; do
+        echo; c_bold "Priority $_slot of $_cnt:"
+        fallback_pick_node "$_draft" "$_slot" || { c_ylw "Cancelled; the pool is unchanged."; return 0; }
+        _slot=$((_slot + 1))
+    done
+    echo; fallback_show "$_draft"
+    while :; do
+        printf 'New order (e.g. 1 3 2), Enter to keep: '
+        read -r _ord || true
+        [ -n "${_ord:-}" ] || break
+        _fallback_positions_ok "$_ord" || continue
+        # shellcheck disable=SC2086 # each position is its own argument
+        if py "$MKFALLBACK" order --pool "$_draft" $_ord; then break; fi
+    done
+    fallback_ask_timing || { c_ylw "Cancelled; the pool is unchanged."; return 0; }
+    printf 'Return to a higher-priority node when it is back online? [Y/n]: '
+    read -r _fret || true
+    case "${_fret:-y}" in n|N) _fret=off ;; *) _fret=on ;; esac
+    printf 'Turn fallback on now? [Y/n]: '
+    read -r _fon || true
+    locked_call fallback_install "$_draft" "$_ti" "$_td" "$_tu" "$_tt" "$_fret" || return 0
+    case "${_fon:-y}" in
+        n|N) locked_call fallback_switch off; c_grn "Pool saved. Turn fallback on with 8 when you want it." ;;
+        *) fallback_turn_on ;;
+    esac
+}
+
+fallback_menu_add() {
+    sub_any || { c_ylw "Add a subscription first (main menu 2)."; return 0; }
+    ensure_run_dir
+    _draft="$RUN_DIR/fallback.draft"; rm -f "$_draft"
+    if [ -s "$FB_POOL" ]; then cp "$FB_POOL" "$_draft" || return 0; fi
+    # A damaged pool file is reported now, not after the node is picked.
+    _fcount="$(py "$MKFALLBACK" count --pool "$_draft")" \
+        || { c_red "Set up a new pool with 1."; return 0; }
+    _fcount="${_fcount#* }"
+    _fallback_ask "Position in the pool" 1 "$((_fcount + 1))" "$((_fcount + 1))" || { c_ylw "Cancelled."; return 0; }
+    _fpos="$_fa"
+    fallback_pick_node "$_draft" "$_fpos" || { c_ylw "Cancelled."; return 0; }
+    # The pick was checked against a copy; the add runs on the pool as it is now,
+    # so a refresh that changed it meanwhile is not overwritten.
+    locked_call fallback_add "$_fid" "$_node" "$_fpos"
+}
+
+fallback_test() {
+    [ -s "$FB_POOL" ] || { c_ylw "The pool is empty: set one up with 1."; return 0; }
+    echo "Checking every pool node through its own test core..."
+    mkdir -p "$INGRESS_RUN"
+    PROXY_UNIFI_TERMINAL_SAFE_EMOJI=1 py "$MKFALLBACK" test --pool "$FB_POOL" --state "$FB_STATE" \
+        --subs-dir "$SUB_DIR" --cli "$BIN_DIR/proxy-unifi" --timeout "$FB_TIMEOUT"
+}
+
+# Check every node, turn the watchdog on, and run it once right away: it
+# applies the highest-priority node that answers.
+fallback_turn_on() {
+    _fusable="$(py "$MKFALLBACK" count --pool "$FB_POOL" 2>/dev/null | cut -d' ' -f1)"
+    [ "${_fusable:-0}" -ge 2 ] || { c_red "The pool needs at least 2 nodes (set one up with 1)."; return 0; }
+    fallback_test
+    locked_call fallback_switch on || return 0
+    # The journal's priority prefix means nothing on a terminal.
+    fallback_check | sed 's/^<5>fallback: /  /'
+    c_grn "Fallback is on."
+}
+
+# --- the locked halves of the menu actions (each in its own transaction) ---
+_fallback_timing_ok() {   # <interval> <down> <up> <timeout>
+    _in_range "$1" 5 600 && _in_range "$2" 1 20 && _in_range "$3" 1 50 && _in_range "$4" 2 30
+}
+
+fallback_install() {   # <draft> <interval> <down> <up> <timeout> <return on|off>
+    _fallback_timing_ok "$2" "$3" "$4" "$5" || fatal "timing values are out of range"
+    case "$6" in on|off) : ;; *) fatal "return must be on or off" ;; esac
+    py "$MKFALLBACK" count --pool "$1" >/dev/null || fatal "the new pool is malformed"
+    txn_begin
+    atomic_write "$FB_POOL" 600 < "$1" || fatal "could not save the pool"
+    FB_RETURN="$6"
+    fallback_set_timing "$2" "$3" "$4" "$5"     # saves the settings, commits
+}
+
+fallback_add() {   # <subscription id> <node id> <position>
+    sub_valid_id "$1" || fatal "no subscription $1"
+    txn_begin
+    py "$MKFALLBACK" add --pool "$FB_POOL" --sub "$1" --catalog "$SUB_DIR/$1/catalog.json" \
+        --id "$2" --position "$3" || fatal "the pool is unchanged"
+    txn_commit
+    c_grn "Added at position $3."
+}
+
+fallback_remove() {   # <position>
+    _uint "${1:-}" || fatal "enter a position number"
+    txn_begin
+    py "$MKFALLBACK" remove --pool "$FB_POOL" --position "$1" || fatal "the pool is unchanged"
+    # A 1-node pool is no pool. Nodes missing after a refresh still count: they
+    # come back with the provider, and until then the watchdog says it is inactive.
+    _fleft="$(py "$MKFALLBACK" count --pool "$FB_POOL" | cut -d' ' -f2)"
+    if [ "$FALLBACK" = on ] && [ "${_fleft:-0}" -lt 2 ]; then
+        fallback_set off
+        c_ylw "Fallback turned off: fewer than 2 pool nodes remain."
+    fi
+    txn_commit
+    c_grn "Removed position $1."
+    fallback_note_active_left
+}
+
+# fallback_status [--short]: the watchdog's one-line state.
+fallback_status() {
+    PROXY_UNIFI_TERMINAL_SAFE_EMOJI=1 py "$MKFALLBACK" status "$@" --pool "$FB_POOL" --state "$FB_STATE" \
+        --last "$FB_LAST" --selected "$SUB_SELECTED_META" --subs-dir "$SUB_DIR" 2>/dev/null \
+        || echo "the pool cannot be read"
+}
+
+# Say so when the active node left the pool: the next check switches.
+fallback_note_active_left() {
+    [ "$FALLBACK" = on ] || return 0
+    case "$(fallback_status --short)" in
+        "the active node is not in the pool"*)
+            c_ylw "The active node is not in the pool any more: the next check switches to the highest-priority node that answers." ;;
+    esac
+}
+
+fallback_order() {   # <position>...
+    txn_begin
+    py "$MKFALLBACK" order --pool "$FB_POOL" "$@" || fatal "the order is unchanged"
+    txn_commit
+    c_grn "Priority order updated."
+}
+
+fallback_set_timing() {   # <interval> <down> <up> <timeout>
+    _fallback_timing_ok "$1" "$2" "$3" "$4" || fatal "timing values are out of range"
+    txn_begin
+    FB_INTERVAL="$1"; FB_DOWN="$2"; FB_UP="$3"; FB_TIMEOUT="$4"
+    save_settings
+    if [ "$FALLBACK" = on ]; then fallback_set on; fi
+    txn_commit
+    c_grn "Timing: $(fallback_timing_text)."
+}
+
+fallback_toggle_return() {
+    txn_begin
+    if [ "$FB_RETURN" = on ]; then FB_RETURN=off; else FB_RETURN=on; fi
+    save_settings
+    txn_commit
+    c_grn "Return to higher priority: $FB_RETURN."
+}
+
+fallback_switch() {   # on|off
+    txn_begin
+    fallback_set "$1"
+    txn_commit
+    [ "$1" = on ] || c_ylw "Fallback is off. The pool is kept."
+}
+
+# Interactive subscriptions submenu.
+menu_sub() {
+    load_settings
+    echo "Subscriptions:"
+    if sub_any; then sub_summary; else echo "  (none yet: add one with 3)"; fi
+    _an="$(sub_active_line)"
+    [ -z "$_an" ] || echo "Active node: $_an"
+    echo
+    echo " 1. Choose active node"
+    echo " 2. Show a subscription's nodes"
+    echo " 3. Add a subscription"
+    echo " 4. Remove a subscription"
+    echo " 5. Rename a subscription"
+    echo " 6. Refresh all now"
+    echo " 7. Refresh interval (every ${SUB_REFRESH_HOURS}h)"
+    echo " 8. User-Agent"
+    echo " 0. Back"
+    printf 'Choice: '
+    read -r _s || true
+    echo
+    case "${_s:-0}" in
+        1) fallback_confirm_manual || return 0
+           sub_pick || return 0
+           sub_show "$_id"; echo; printf 'Node number to select: '; read -r _n || true
            if [ -z "${_n:-}" ]; then c_ylw "Cancelled."
-           elif sub_shown_node "$_n"; then locked_call sub_select "$_n" "$_node"
+           elif sub_shown_node "$_id" "$_n"; then locked_call sub_select "$_id" "$_n" "$_node"
            else c_red "No node #$_n in the list shown."; fi ;;
-        4) locked_call sub_refresh ;;
-        5) printf 'Refresh interval in hours [%s]: ' "$SUB_REFRESH_HOURS"; read -r _h || true
+        2) sub_pick || return 0
+           sub_list "$_id" ;;
+        3) printf 'Subscription URL (https): '; read -r _u || true
+           [ -n "${_u:-}" ] || { c_ylw "Cancelled."; return 0; }
+           printf 'Name (Enter = from the provider): '; read -r _nm || true
+           locked_call sub_add "$_u" "${_nm:-}" ;;
+        4) sub_pick || return 0
+           printf 'Remove subscription %s? [y/N]: ' "$_id"; read -r _c || true
+           if [ "${_c:-}" = "y" ]; then locked_call sub_remove "$_id"; else c_ylw "Cancelled."; fi ;;
+        5) sub_pick || return 0
+           printf 'New name: '; read -r _nm || true
+           if [ -n "${_nm:-}" ]; then locked_call sub_rename "$_id" "$_nm"; else c_ylw "Unchanged."; fi ;;
+        6) sub_refresh_all ;;
+        7) printf 'Refresh interval in hours [%s]: ' "$SUB_REFRESH_HOURS"; read -r _h || true
            if [ -n "${_h:-}" ]; then locked_call sub_set_interval "$_h"; else c_ylw "Unchanged."; fi ;;
-        6) printf 'User-Agent [%s]: ' "$SUB_USER_AGENT"; read -r _ua || true
-           if [ -n "${_ua:-}" ]; then locked_call sub_set_user_agent "$_ua"; else c_ylw "Unchanged."; fi ;;
-        7) printf 'Remove the subscription? [y/N]: '; read -r _c || true
-           if [ "${_c:-}" = "y" ]; then locked_call sub_remove; else c_ylw "Cancelled."; fi ;;
+        8) printf 'Subscription number, or d for the default (now %s): ' "$SUB_USER_AGENT"; read -r _w || true
+           case "${_w:-}" in
+               "") c_ylw "Cancelled." ;;
+               d|D) printf 'Default User-Agent [%s]: ' "$SUB_USER_AGENT"; read -r _ua || true
+                    if [ -n "${_ua:-}" ]; then locked_call sub_set_user_agent "$_ua"; else c_ylw "Unchanged."; fi ;;
+               *) sub_valid_id "$_w" || { c_red "no subscription $_w"; return 0; }
+                  SHOWN_SUB="$(sub_fp "$_w")"
+                  printf 'User-Agent for subscription %s [%s] (Enter = the default): ' "$_w" "$(sub_ua "$_w")"
+                  read -r _ua || true
+                  locked_call sub_set_ua "$_w" "${_ua:-}" ;;
+           esac ;;
         0|"") : ;;
         *) c_red "invalid choice" ;;
     esac
 }
 
 # --------------------------------------------------------------------------
-# Subscriptions (link lists and validated Xray JSON pools; scheduled refresh)
+# Subscriptions (link lists and validated Xray JSON pools; scheduled refresh).
+# Each lives in $SUB_DIR/<id>/ (url.txt, catalog.json, name, optional ua,
+# status); ids are stable, so removing one never renumbers the others.
 # --------------------------------------------------------------------------
+sub_valid_id() { _in_range "${1:-}" 1 999 && [ -s "$SUB_DIR/$1/url.txt" ]; }
+sub_ids() {
+    for _sd in "$SUB_DIR"/*/; do
+        _sd="${_sd%/}"; _sd="${_sd##*/}"
+        if sub_valid_id "$_sd"; then echo "$_sd"; fi
+    done | sort -n
+}
+sub_any() { [ -n "$(sub_ids)" ]; }
+sub_ua() { if [ -s "$SUB_DIR/$1/ua" ]; then cat "$SUB_DIR/$1/ua"; else printf '%s' "$SUB_USER_AGENT"; fi; }
+sub_summary() { py "$MKSUB" subs --dir "$SUB_DIR" 2>/dev/null | cut -f2-; }
+sub_status_write() { printf '%s' "$2" | atomic_write "$SUB_DIR/$1/status" 600; }
+
+# The subscription the active node came from ("" for none).
+sub_selected_sub() {
+    [ -s "$SUB_SELECTED_META" ] || return 0
+    py -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get("sub", ""))' \
+        "$SUB_SELECTED_META" 2>/dev/null || true
+}
+
+# "[name] label (scheme)" of the active subscription node.
+sub_active_line() {
+    [ -s "$SUB_SELECTED_META" ] || return 0
+    PROXY_UNIFI_TERMINAL_SAFE_EMOJI=1 py - "$BIN_DIR" "$SUB_SELECTED_META" "$SUB_DIR" <<'PYEOF' 2>/dev/null || true
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import mksub
+meta = json.load(open(sys.argv[2], encoding="utf-8"))
+sub = str(meta.get("sub", ""))
+print("[%s] %s (%s)" % (mksub.sub_name(sys.argv[3], sub, 24) if sub.isdigit() else "?",
+                        mksub.clean(meta.get("label", ""), 36) or "(no label)",
+                        mksub.clean(meta.get("scheme", ""), 12)))
+PYEOF
+}
+
+# Record which subscription a selection metadata file came from.
+sub_meta_add_sub() {   # <meta file> <subscription id>
+    py - "$1" "$2" <<'PYEOF'
+import json, os, sys
+path = sys.argv[1]
+with open(path, encoding="utf-8") as fh:
+    meta = json.load(fh)
+meta["sub"] = sys.argv[2]
+with open(path + ".tmp", "w", encoding="utf-8") as fh:
+    fh.write(json.dumps(meta, ensure_ascii=True, sort_keys=True) + "\n")
+os.chmod(path + ".tmp", 0o600)
+os.replace(path + ".tmp", path)
+PYEOF
+}
+
+# The provider's title, else the URL's host.
+sub_name_default() {
+    py - "$SUB_DIR/$1" <<'PYEOF' 2>/dev/null || echo subscription
+import json, sys
+from urllib.parse import urlsplit
+folder = sys.argv[1]
+try:
+    title = json.load(open(folder + "/catalog.json", encoding="utf-8")).get("meta", {}).get("title", "")
+except (OSError, ValueError, AttributeError):
+    title = ""
+# An unreadable URL fails the script: the caller's fallback name applies.
+print(title or urlsplit(open(folder + "/url.txt", encoding="utf-8").read().strip()).hostname
+      or "subscription")
+PYEOF
+}
+
+_sub_check_name() {
+    [ "${#1}" -le 64 ] || fatal "a name is at most 64 characters"
+    if LC_ALL=C printf '%s' "$1" | grep -q '[[:cntrl:]]'; then fatal "a name cannot contain control characters"; fi
+}
+
+# The single-subscription layout of earlier versions becomes subscription 1.
+sub_migrate() {
+    [ -s "$SUB_DIR/url.txt" ] || return 0
+    txn_begin
+    { mkdir -p "$SUB_DIR/1" && chmod 700 "$SUB_DIR" "$SUB_DIR/1"; } || fatal "could not migrate the subscription"
+    mv "$SUB_DIR/url.txt" "$SUB_DIR/1/url.txt" || fatal "could not migrate the subscription"
+    if [ -f "$SUB_DIR/catalog.json" ]; then
+        mv "$SUB_DIR/catalog.json" "$SUB_DIR/1/catalog.json" || fatal "could not migrate the subscription"
+    fi
+    sub_name_default 1 | atomic_write "$SUB_DIR/1/name" 600 || fatal "could not migrate the subscription"
+    if [ -s "$SUB_SELECTED_META" ]; then
+        sub_meta_add_sub "$SUB_SELECTED_META" 1 || fatal "could not migrate the subscription selection"
+    fi
+    txn_commit
+}
+
+# Choose a subscription (skipped when there is only one); prints its id.
+# Prompts go to stderr: callers capture the id.
+# Prints "<id> <URL fingerprint>" of the subscription chosen, as it was listed.
+sub_choose() {
+    _ids="$(sub_ids)"
+    [ -n "$_ids" ] || { c_ylw "No subscriptions yet: add one first." >&2; return 1; }
+    if [ "$(printf '%s\n' "$_ids" | wc -l | tr -d ' ')" = 1 ]; then sub_fp "$_ids"; return 0; fi
+    _fps="$(for _i in $_ids; do sub_fp "$_i"; done)"
+    sub_summary >&2
+    printf 'Subscription number: ' >&2
+    read -r _sc || true
+    [ -n "${_sc:-}" ] || { c_ylw "Cancelled." >&2; return 1; }
+    case "$_sc" in *[!0-9]*) c_red "no subscription $_sc" >&2; return 1 ;; esac
+    printf '%s\n' "$_fps" | grep "^$_sc " || { c_red "no subscription $_sc" >&2; return 1; }
+}
+
+# Choose a subscription: sets _id, and SHOWN_SUB so the change that follows
+# applies only to the subscription that was listed.
+sub_pick() {
+    _pick="$(sub_choose)" || return 1
+    _id="${_pick%% *}"; SHOWN_SUB="$_pick"
+}
+
+# List a subscription's nodes from a private copy. A number typed afterwards
+# then means the node that was on screen, even if a refresh reorders the list.
+sub_show() {   # <subscription id> [pool file whose priorities to show]
+    ensure_run_dir
+    cp "$SUB_DIR/$1/catalog.json" "$RUN_DIR/shown-$1.json" 2>/dev/null \
+        || fatal "subscription $1 has no nodes yet (refresh it)"
+    sub_list "$1" "${2:-$FB_POOL}" "$RUN_DIR/shown-$1.json"
+}
+
+# The permanent id of the node that sub_show listed as <number>; sets _node.
+sub_shown_node() {   # <subscription id> <node number>
+    case "${2:-}" in ""|*[!0-9]*) return 1 ;; esac
+    _node="$(py "$MKSUB" extract --file "$RUN_DIR/shown-$1.json" --index "$2" \
+        --meta-file "$RUN_DIR/shown.meta" 2>/dev/null | cut -f1)" && [ -n "$_node" ]
+}
+
 sub_hwid() {
     # stable random UUID per install; NOT derived from any hardware identifier
     if [ ! -s "$SUB_HWID_FILE" ]; then
@@ -2918,12 +4451,13 @@ sub_hwid() {
     cat "$SUB_HWID_FILE"
 }
 
-# Fetch a given URL into a candidate catalog file (does NOT touch stored state).
+# Fetch a URL into a candidate catalog file (does NOT touch stored state).
 # Secrets (URL, HWID) are passed via mode-600 files, never on the command line.
-# Temp files live in the per-command private run directory.
-# Args: <url> <dest-catalog-file>. Returns 0 and writes dest on success.
+# Temp files live in the per-command private run directory. On failure the
+# provider's or parser's message is left in SUB_FETCH_ERROR.
+# Args: <url> <dest-catalog-file> <user-agent>. Returns 0 and writes dest on success.
 sub_fetch_to() {
-    _f_url="$1"; _f_dest="$2"
+    _f_url="$1"; _f_dest="$2"; SUB_FETCH_ERROR=""
     mkdir -p "$SUB_DIR" || { err "could not create $SUB_DIR"; return 1; }
     chmod 700 "$SUB_DIR" 2>/dev/null || true
     ensure_run_dir
@@ -2932,19 +4466,21 @@ sub_fetch_to() {
     printf '%s' "$_f_url" | atomic_write "$_f_urlf" 600 \
         || { err "could not stage URL"; return 1; }
     sub_hwid >/dev/null || { err "could not prepare HWID"; return 1; }
-    if py "$MKSUB" fetch --url-file "$_f_urlf" --hwid-file "$SUB_HWID_FILE" --ua "$SUB_USER_AGENT" \
+    if py "$MKSUB" fetch --url-file "$_f_urlf" --hwid-file "$SUB_HWID_FILE" --ua "$3" \
             > "$_f_cat" 2>"$_f_err" && [ -s "$_f_cat" ]; then
         chmod 600 "$_f_cat"
         if mv -f "$_f_cat" "$_f_dest"; then
             rm -rf "$_fetch_dir"
             return 0
         fi
-        err "could not write catalog"
+        SUB_FETCH_ERROR="could not write catalog"
     else
         _f_message=""
         IFS= read -r _f_message < "$_f_err" || true
-        err "${_f_message#mksub: error: }"
+        SUB_FETCH_ERROR="${_f_message#mksub: error: }"
+        SUB_FETCH_ERROR="${SUB_FETCH_ERROR:-fetch failed}"
     fi
+    err "$SUB_FETCH_ERROR"
     rm -rf "$_fetch_dir"
     return 1
 }
@@ -2952,69 +4488,60 @@ sub_fetch_to() {
 sub_add() {
     [ -n "${1:-}" ] || fatal "a subscription URL is required"
     case "$1" in https://*) : ;; *) fatal "subscription URL must start with https://" ;; esac
-    mkdir -p "$SUB_DIR"; chmod 700 "$SUB_DIR"
-    txn_begin
+    [ -z "${2:-}" ] || _sub_check_name "$2"
+    [ "$(sub_ids | wc -l | tr -d ' ')" -lt "$SUB_MAX" ] || fatal "at most $SUB_MAX subscriptions"
+    _new=1
+    for _x in $(sub_ids); do _new=$((_x + 1)); done
+    [ "$_new" -le 999 ] || fatal "no free subscription number"
     c_grn "Fetching subscription..."
-    # Fetch to a candidate catalog FIRST; only commit the URL + catalog (and clear
-    # any previous selection) once we have a valid non-empty result. A failed add
-    # therefore never replaces a working subscription with a broken one.
+    # Fetch to a candidate catalog FIRST: a failed add stores nothing.
     ensure_run_dir; _cand="$RUN_DIR/new-catalog.json"
-    if ! sub_fetch_to "$1" "$_cand"; then
-        rm -f "$_cand"
-        fatal "subscription not added (fetch/parse failed)"
-    fi
-    # commit URL + catalog only after a valid candidate exists; check every write
-    printf '%s' "$1" | atomic_write "$SUB_URL_FILE" 600 || fatal "could not store subscription URL"
-    atomic_write "$SUB_CATALOG" 600 < "$_cand" || fatal "could not store catalog"
-    rm -f "$SUB_SELECTED" "$SUB_SELECTED_META"
+    sub_fetch_to "$1" "$_cand" "$SUB_USER_AGENT" || fatal "subscription not added (fetch/parse failed)"
+    txn_begin
+    { mkdir -p "$SUB_DIR/$_new" && chmod 700 "$SUB_DIR" "$SUB_DIR/$_new"; } || fatal "could not store the subscription"
+    printf '%s' "$1" | atomic_write "$SUB_DIR/$_new/url.txt" 600 || fatal "could not store subscription URL"
+    atomic_write "$SUB_DIR/$_new/catalog.json" 600 < "$_cand" || fatal "could not store catalog"
+    sub_status_write "$_new" "ok $(date +%s)" || fatal "could not store the subscription"
+    if [ -n "${2:-}" ]; then printf '%s' "$2"; else sub_name_default "$_new"; fi \
+        | atomic_write "$SUB_DIR/$_new/name" 600 || fatal "could not store the subscription name"
     enable_refresh_timer || fatal "subscription stored, but automatic refresh timer could not be enabled"
     txn_commit
-    c_grn "Subscription added."
-    sub_list
+    c_grn "Subscription $_new added."
+    sub_list "$_new"
 }
 
-sub_list() {   # [catalog copy]
-    _lc="${1:-$SUB_CATALOG}"
-    [ -f "$_lc" ] || fatal "no subscription catalog yet (menu -> Manage a multi-server subscription -> Refresh)"
-    _sel="$(cat "$SUB_SELECTED" 2>/dev/null || true)"
-    PROXY_UNIFI_TERMINAL_SAFE_EMOJI=1 py "$MKSUB" render --file "$_lc" --selected "$_sel"
-}
-# The menu lists a copy of the catalog and selects by the node's permanent id
-# from that copy: a refresh while the user reads cannot shift the numbers.
-sub_show() {
-    ensure_run_dir
-    cp "$SUB_CATALOG" "$RUN_DIR/shown.json" 2>/dev/null \
-        || fatal "no subscription catalog yet (menu -> Manage a multi-server subscription -> Refresh)"
-    sub_list "$RUN_DIR/shown.json"
-}
-sub_shown_node() {   # <node number>
-    case "${1:-}" in ""|*[!0-9]*) return 1 ;; esac
-    _node="$(py "$MKSUB" extract --file "$RUN_DIR/shown.json" --index "$1" \
-        --meta-file "$RUN_DIR/shown.meta" 2>/dev/null | cut -f1)" && [ -n "$_node" ]
+sub_list() {   # <subscription id> [pool file whose priorities to show] [catalog copy]
+    _lc="${3:-$SUB_DIR/$1/catalog.json}"
+    [ -f "$_lc" ] || fatal "subscription $1 has no nodes yet (refresh it)"
+    _sel=""
+    [ "$(sub_selected_sub)" != "$1" ] || _sel="$(cat "$SUB_SELECTED" 2>/dev/null || true)"
+    PROXY_UNIFI_TERMINAL_SAFE_EMOJI=1 py "$MKSUB" render --file "$_lc" --selected "$_sel" \
+        --pool "${2:-$FB_POOL}" --sub "$1"
 }
 
-sub_select() {   # <node number> [the node's id, as shown]
-    [ -n "${1:-}" ] || fatal "a node number is required"
-    case "$1" in ""|*[!0-9]*) fatal "select takes a node NUMBER from the subscription list";; esac
-    case "${2:-}" in *[!0-9a-f]*) fatal "invalid node id";; esac
-    [ -f "$SUB_CATALOG" ] || fatal "no catalog yet (refresh the subscription first)"
+sub_select() {   # <subscription id> <node number> [the node's id, as shown]
+    sub_valid_id "${1:-}" || fatal "no subscription ${1:-}"
+    case "${2:-}" in ""|*[!0-9]*) fatal "select takes a node NUMBER from the subscription list";; esac
+    case "${3:-}" in *[!0-9a-f]*) fatal "invalid node id";; esac
+    _scat="$SUB_DIR/$1/catalog.json"
+    [ -f "$_scat" ] || fatal "no catalog yet (refresh the subscription first)"
     txn_begin
     ensure_run_dir
     _meta="$RUN_DIR/selection.json"
     _payload="$RUN_DIR/selection.payload"
-    if [ -n "${2:-}" ]; then
-        _row="$(py "$MKSUB" extract --file "$SUB_CATALOG" --id "$2" \
+    if [ -n "${3:-}" ]; then
+        _row="$(py "$MKSUB" extract --file "$_scat" --id "$3" \
             --meta-file "$_meta" --payload-file "$_payload" 2>/dev/null)" \
-            || fatal "node #$1 left the subscription when its list was refreshed; nothing was changed"
+            || fatal "node #$2 left subscription $1 when its list was refreshed; nothing was changed"
     else
-        _row="$(py "$MKSUB" extract --file "$SUB_CATALOG" --index "$1" \
+        _row="$(py "$MKSUB" extract --file "$_scat" --index "$2" \
             --meta-file "$_meta" --payload-file "$_payload" 2>/dev/null)" \
-            || fatal "no node #$1 in the subscription"
+            || fatal "no node #$2 in subscription $1"
     fi
     _id="${_row%%"$TAB"*}"; _row="${_row#*"$TAB"}"
     _ok="${_row%%"$TAB"*}"; _row="${_row#*"$TAB"}"
     _reason="${_row%%"$TAB"*}"; _kind="${_row#*"$TAB"}"
-    [ "$_ok" = "1" ] || fatal "node #$1 is unsupported${_reason:+ ($_reason)}"
+    [ "$_ok" = "1" ] || fatal "node #$2 is unsupported${_reason:+ ($_reason)}"
     [ -z "$_reason" ] || c_ylw "Provider profile warning: $_reason"
     if [ "$_kind" = "pool" ]; then
         # JSON balancer/pool profile: extract its raw JSON and import via the
@@ -3027,42 +4554,65 @@ sub_select() {   # <node number> [the node's id, as shown]
             || fatal "selected node payload is empty"
         _FROM_SUB=1 _QUIET=1 cmd_import "$_link"
     fi
+    # A node chosen by hand takes over from the fallback watchdog.
+    [ "${_KEEP_FALLBACK:-0}" = 1 ] || fallback_detach
     # record the selection only after a successful import; check the write
-    mkdir -p "$SUB_DIR" || fatal "could not record selection"
+    sub_meta_add_sub "$_meta" "$1" || fatal "could not record selection metadata"
     printf '%s' "$_id" | atomic_write "$SUB_SELECTED" 600 || fatal "could not record selection marker"
     atomic_write "$SUB_SELECTED_META" 600 < "$_meta" || fatal "could not record selection metadata"
     txn_commit
-    [ "${_QUIET:-0}" = 1 ] || c_grn "Selected subscription node #$1 (id $_id)."
+    [ "${_QUIET:-0}" = 1 ] || c_grn "Selected node #$2 of subscription $1."
 }
 
-sub_refresh() {
-    [ -s "$SUB_URL_FILE" ] || fatal "no subscription configured"
-    ensure_run_dir; _candidate="$RUN_DIR/refreshed-catalog.json"
-    sub_fetch_to "$(cat "$SUB_URL_FILE")" "$_candidate" \
-        || { err "refresh failed; keeping the current catalog and tunnel"; return 1; }
-    txn_begin
-    atomic_write "$SUB_CATALOG" 600 < "$_candidate" || fatal "could not install refreshed catalog"
-    [ "${_AUTO_REFRESH:-0}" = 1 ] || c_grn "Catalog refreshed."
-    _sel="$(cat "$SUB_SELECTED" 2>/dev/null || true)"
-    if [ -z "$_sel" ] || [ ! -s "$SUB_SELECTED_META" ]; then
-        txn_commit
-        [ "${_AUTO_REFRESH:-0}" = 1 ] || sub_list
+# Refreshes download without the lock, so they can overlap. Each takes the next
+# number under the lock; only the latest one started (for the same URL, in case
+# the subscription was replaced) may record its result.
+sub_refresh_begin() {   # <subscription id>: prints this refresh's number
+    sub_valid_id "$1" || return 1
+    _rs="$(cat "$SUB_DIR/$1/refresh-seq" 2>/dev/null || true)"
+    _uint "$_rs" || _rs=0
+    _rs=$((_rs + 1))
+    printf '%s' "$_rs" | atomic_write "$SUB_DIR/$1/refresh-seq" 600 || return 1
+    printf '%s' "$_rs"
+}
+sub_refresh_current() {   # <subscription id> <URL it was fetched from> <its number>
+    _uint "$3" && sub_valid_id "$1" && [ "$(cat "$SUB_DIR/$1/url.txt")" = "$2" ] \
+        && [ "$(cat "$SUB_DIR/$1/refresh-seq" 2>/dev/null)" = "$3" ]
+}
+
+# Install a freshly fetched catalog (under the lock), then follow the active
+# node and the fallback pool entries of this subscription to it.
+sub_install() {   # <subscription id> <candidate catalog> <URL it was fetched from> <its number>
+    if ! sub_refresh_current "$1" "$3" "$4"; then
+        info "subscription $1 changed during the refresh; its result is discarded."
         return 0
     fi
+    txn_begin
+    atomic_write "$SUB_DIR/$1/catalog.json" 600 < "$2" || fatal "could not install refreshed catalog"
+    sub_status_write "$1" "ok $(date +%s)" || fatal "could not record the refresh"
+    if [ -s "$FB_POOL" ]; then
+        py "$MKFALLBACK" rematch --pool "$FB_POOL" --sub "$1" --catalog "$SUB_DIR/$1/catalog.json" \
+            || fatal "could not update the fallback pool"
+    fi
+    _sel="$(cat "$SUB_SELECTED" 2>/dev/null || true)"
+    if [ -z "$_sel" ] || [ "$(sub_selected_sub)" != "$1" ]; then
+        txn_commit
+        return 0
+    fi
+    ensure_run_dir
     _new_meta="$RUN_DIR/refreshed-selection.json"
     _match_err="$RUN_DIR/refreshed-selection.err"
-    if _match="$(py "$MKSUB" match --file "$SUB_CATALOG" --selection-file "$SUB_SELECTED_META" \
+    if _match="$(py "$MKSUB" match --file "$SUB_DIR/$1/catalog.json" --selection-file "$SUB_SELECTED_META" \
         --active-link-file "$OUTBOUND_LINK" --meta-file "$_new_meta" 2>"$_match_err")"; then
         _new_index="${_match%%"$TAB"*}"; _match_rest="${_match#*"$TAB"}"
         _new_id="${_match_rest%%"$TAB"*}"
         if [ "$_new_id" = "$_sel" ]; then
-            atomic_write "$SUB_SELECTED_META" 600 < "$_new_meta" \
+            { sub_meta_add_sub "$_new_meta" "$1" && atomic_write "$SUB_SELECTED_META" 600 < "$_new_meta"; } \
                 || fatal "could not store refreshed selection metadata"
             txn_commit
-            [ "${_AUTO_REFRESH:-0}" = 1 ] || info "selected node is unchanged."
         else
-            _QUIET=1 sub_select "$_new_index"
-            info "selected node changed; validated and applied refreshed provider configuration."
+            _KEEP_FALLBACK=1 _QUIET=1 sub_select "$1" "$_new_index"
+            info "subscription $1: the active node changed; validated and applied its new configuration."
         fi
     else
         _match_rc=$?
@@ -3072,14 +4622,45 @@ sub_refresh() {
             fatal "could not match selected subscription node${_match_msg:+ (${_match_msg#mksub: error: })}"
         fi
         txn_commit
-        c_ylw "Selected node was removed or refresh matching was ambiguous; active tunnel kept unchanged."
+        c_ylw "Subscription $1: the active node was removed or matching was ambiguous; tunnel kept unchanged."
     fi
 }
 
+sub_mark_failed() {   # <subscription id> <reason> <URL it was fetched from> <its number>
+    sub_refresh_current "$1" "$3" "$4" || return 0
+    sub_status_write "$1" "fail $(date +%s) $(printf '%s' "$2" | tr -d '\n' | cut -c1-120)"
+}
+
+# Refresh every subscription. Downloads run without the CLI lock (a slow
+# provider must not hold up the menu or the fallback watchdog); only installing
+# each result takes it. One failing subscription keeps its nodes and does not
+# stop the others.
+sub_refresh_all() {
+    _rf_ids="$(sub_ids)"
+    [ -n "$_rf_ids" ] || { [ "${_AUTO_REFRESH:-0}" = 1 ] || c_ylw "No subscriptions to refresh."; return 0; }
+    _rf_rc=0
+    for _rf in $_rf_ids; do
+        _rf_seq="$( locked_call sub_refresh_begin "$_rf" )" || continue   # removed meanwhile
+        _rf_seq="${_rf_seq##*[!0-9]}"   # after any transaction-recovery notice
+        _rf_url="$(cat "$SUB_DIR/$_rf/url.txt" 2>/dev/null)" || continue
+        ensure_run_dir; _rf_cand="$RUN_DIR/refresh-$_rf.json"
+        if sub_fetch_to "$_rf_url" "$_rf_cand" "$(sub_ua "$_rf")"; then
+            if ( locked_call sub_install "$_rf" "$_rf_cand" "$_rf_url" "$_rf_seq" ); then
+                [ "${_AUTO_REFRESH:-0}" = 1 ] || c_grn "Subscription $_rf refreshed."
+            else
+                _rf_rc=1
+            fi
+        else
+            ( locked_call sub_mark_failed "$_rf" "$SUB_FETCH_ERROR" "$_rf_url" "$_rf_seq" ) || true
+            _rf_rc=1
+            [ "${_AUTO_REFRESH:-0}" = 1 ] || c_ylw "Subscription $_rf: refresh failed; its nodes are kept."
+        fi
+    done
+    return "$_rf_rc"
+}
+
 sub_set_interval() {
-    if ! _uint "$1" || [ "$1" -lt 1 ] || [ "$1" -gt 8760 ]; then
-        fatal "refresh interval must be 1-8760 hours"
-    fi
+    _in_range "$1" 1 8760 || fatal "refresh interval must be 1-8760 hours"
     txn_begin
     SUB_REFRESH_HOURS="$1"; save_settings
     enable_refresh_timer || fatal "could not update refresh timer"
@@ -3087,7 +4668,7 @@ sub_set_interval() {
     c_grn "Automatic refresh interval set to ${SUB_REFRESH_HOURS}h."
 }
 
-sub_set_user_agent() {
+_sub_check_ua() {
     py - "$1" <<'PYEOF' || fatal "User-Agent must contain printable ASCII only and cannot include quotes or backslashes"
 import sys
 value = sys.argv[1]
@@ -3096,47 +4677,194 @@ if not value or len(value) > 120:
 if any(ord(ch) < 0x20 or ord(ch) > 0x7e or ch in '"\\' for ch in value):
     raise SystemExit(1)
 PYEOF
+}
+
+sub_set_user_agent() {
+    _sub_check_ua "$1"
     txn_begin
     SUB_USER_AGENT="$1"; save_settings
     txn_commit
-    c_grn "Subscription User-Agent updated. Refresh to test provider compatibility."
+    c_grn "Default subscription User-Agent updated. Refresh to test provider compatibility."
 }
 
-sub_remove() {
+sub_set_ua() {   # <subscription id> [user-agent]: empty uses the default again
+    sub_valid_id "$1" || fatal "no subscription $1"
+    [ -z "${2:-}" ] || _sub_check_ua "$2"
     txn_begin
-    disable_refresh_timer
-    rm -f "$SUB_URL_FILE" "$SUB_CATALOG" "$SUB_SELECTED" "$SUB_SELECTED_META"
+    if [ -n "${2:-}" ]; then
+        printf '%s' "$2" | atomic_write "$SUB_DIR/$1/ua" 600 || fatal "could not store the User-Agent"
+    else
+        rm -f "$SUB_DIR/$1/ua" || fatal "could not clear the User-Agent"
+    fi
     txn_commit
-    c_ylw "Subscription removed (HWID kept). The active tunnel is unchanged."
-    info "To also stop proxying, use the menu (Stop) or import a different link."
+    c_grn "Subscription $1 now uses the User-Agent '$(sub_ua "$1")'. Refresh to test it."
 }
 
-sub_status() {
-    if [ ! -s "$SUB_URL_FILE" ]; then echo "subscription: (none)"; return; fi
-    echo "subscription: configured"
-    if [ -f "$SUB_CATALOG" ]; then
-        py - "$BIN_DIR" "$SUB_CATALOG" <<'PYEOF' 2>/dev/null || true
+sub_rename() {   # <subscription id> <name>
+    sub_valid_id "$1" || fatal "no subscription $1"
+    _sub_check_name "$2"
+    txn_begin
+    printf '%s' "$2" | atomic_write "$SUB_DIR/$1/name" 600 || fatal "could not store the name"
+    txn_commit
+    c_grn "Subscription $1 renamed."
+}
+
+sub_remove() {   # <subscription id>
+    sub_valid_id "$1" || fatal "no subscription $1"
+    txn_begin
+    rm -rf "${SUB_DIR:?}/$1" || fatal "could not remove subscription $1"
+    if [ "$(sub_selected_sub)" = "$1" ]; then rm -f "$SUB_SELECTED" "$SUB_SELECTED_META"; fi
+    if [ -s "$FB_POOL" ]; then
+        _left="$(py "$MKFALLBACK" drop-sub --pool "$FB_POOL" --sub "$1")" \
+            || fatal "could not update the fallback pool"
+        if [ "$FALLBACK" = on ] && [ "${_left:-0}" -lt 2 ]; then
+            fallback_set off
+            c_ylw "Fallback turned off: fewer than 2 pool nodes remain."
+        fi
+    fi
+    sub_any || disable_refresh_timer
+    txn_commit
+    c_ylw "Subscription $1 removed (HWID kept)."
+    if [ "$FALLBACK" = on ]; then fallback_note_active_left; else info "The active tunnel is unchanged."; fi
+}
+
+# --------------------------------------------------------------------------
+# Fallback pool: one node's check and one switch, called back by mkfallback.py
+# while it runs the watchdog.
+# --------------------------------------------------------------------------
+# Prints "ok MS" or "fail ERROR". live: through the UniFi VPN client into the
+# running core ("fail nolive" without one); core: through a test core built for
+# that node alone.
+_fallback_probe() {   # <subscription id> <node id> <live|core>
+    sub_valid_id "${1:-}" || { echo "fail no such subscription"; return 0; }
+    PING_TIMEOUT="$FB_TIMEOUT"
+    if [ "${3:-}" = live ]; then
+        _wgif="$(unifi_client_if)"
+        if [ -z "$_wgif" ] || ! service_healthy; then echo "fail nolive"; return 0; fi
+        _http_probe -X GET -4 --noproxy '*' --interface "$_wgif" "$PING_URL"
+    else
+        ensure_run_dir
+        _row="$(py "$MKSUB" extract --file "$SUB_DIR/$1/catalog.json" --id "${2:-}" \
+            --meta-file "$RUN_DIR/fb.meta" --payload-file "$RUN_DIR/fb.payload" 2>/dev/null)" \
+            || { echo "fail missing from subscription"; return 0; }
+        case "$_row" in *"${TAB}1${TAB}"*) : ;; *) echo "fail not supported"; return 0 ;; esac
+        if [ "${_row##*"$TAB"}" = pool ]; then _fe=xraypool
+        else _fe="$(engine_for_link_file "$RUN_DIR/fb.payload")"; fi
+        _probe_start "$((FB_TIMEOUT + 15))" 256 "$_fe" "$RUN_DIR/fb.payload" 2>/dev/null \
+            || { echo "fail test core did not start"; return 0; }
+        _http_probe -X GET --proxy "${_proxy_scheme}://127.0.0.1:${_port}" "$PING_URL"
+        _ping_cleanup
+    fi
+    if [ "$_rc" = 0 ]; then echo "ok $_ms"; else echo "fail $_why"; fi
+}
+
+write_fallback_timer() {
+    atomic_write "$FB_SERVICE_FILE" 644 <<EOF || return 1
+[Unit]
+Description=proxy-unifi fallback watchdog run
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=$BIN_DIR/proxy-unifi fallback-check
+Nice=10
+# No "started/finished" pair every interval in the journal. The run's own output
+# (switches, errors) is logged at notice, so it stays.
+SyslogLevel=notice
+LogLevelMax=notice
+EOF
+    atomic_write "$FB_TIMER_FILE" 644 <<EOF || return 1
+[Unit]
+Description=proxy-unifi fallback watchdog
+
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=${FB_INTERVAL}s
+AccuracySec=1s
+Unit=$FB_SERVICE_NAME.service
+
+[Install]
+WantedBy=timers.target
+EOF
+    systemctl daemon-reload 2>/dev/null || return 1
+}
+
+# Turn the watchdog on or off (inside a transaction).
+fallback_set() {   # on|off
+    FALLBACK="$1"; save_settings
+    if [ "$1" = on ]; then
+        write_fallback_timer || fatal "could not write the fallback timer"
+        # A running timer keeps its old interval until it is restarted.
+        { systemctl enable "$FB_SERVICE_NAME.timer" && systemctl restart "$FB_SERVICE_NAME.timer"; } >/dev/null 2>&1 \
+            || fatal "could not start the fallback timer"
+    else
+        systemctl disable --now "$FB_SERVICE_NAME.timer" >/dev/null 2>&1 || true
+    fi
+}
+
+# A manual import detaches any subscription selection (so a later refresh won't
+# think the hand-picked node came from the subscription) and the watchdog.
+# sub_select sets _FROM_SUB=1 to keep its own marker.
+sub_forget_manual() {
+    [ "${_FROM_SUB:-0}" != 1 ] || return 0
+    rm -f "$SUB_SELECTED" "$SUB_SELECTED_META" 2>/dev/null || true
+    fallback_detach
+}
+
+# A node chosen by hand takes over from the watchdog; the pool is kept.
+fallback_detach() {
+    [ "$FALLBACK" = on ] || return 0
+    fallback_set off
+    c_ylw "Fallback turned off: you chose the node yourself (the pool is kept)."
+}
+
+# 0 when a live process holds the CLI lock.
+lock_busy() {
+    [ -d "$LOCK_DIR" ] || return 1
+    _lb="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+    case "$_lb" in ""|*[!0-9]*) return 0 ;; esac
+    kill -0 "$_lb" 2>/dev/null
+}
+
+# One watchdog run (the timer's job). It never waits: a held lock means the
+# user is changing things, and a stopped service stays stopped.
+fallback_check() {
+    [ "$FALLBACK" = on ] || return 0
+    [ "$(_unit_state)" != inactive ] || return 0
+    if lock_busy; then return 0; fi
+    [ -s "$FB_POOL" ] || return 0
+    mkdir -p "$INGRESS_RUN" || return 1
+    py "$MKFALLBACK" run --pool "$FB_POOL" --state "$FB_STATE" --last "$FB_LAST" \
+        --selected "$SUB_SELECTED_META" --cli "$BIN_DIR/proxy-unifi" \
+        --down "$FB_DOWN" --up "$FB_UP" --return "$FB_RETURN" --timeout "$FB_TIMEOUT"
+}
+
+# One watchdog switch, under the lock. A decision that went stale while the
+# run was checking (fallback turned off, the active node changed) exits 3.
+_fallback_apply() {   # <subscription id> <node id> <expected active node id, or ->
+    sub_valid_id "${1:-}" || fatal "no subscription ${1:-}"
+    case "${2:-}" in ""|*[!0-9a-f]*) fatal "invalid node id" ;; esac
+    [ "${#2}" = 64 ] || fatal "invalid node id"
+    [ "$FALLBACK" = on ] || { echo "fallback is off"; exit 3; }
+    _cur="$(cat "$SUB_SELECTED" 2>/dev/null || true)"
+    [ "${_cur:--}" = "${3:-}" ] || { echo "the active node changed; not switching"; exit 3; }
+    [ "$(_unit_state)" != inactive ] || { echo "the service was stopped; not switching"; exit 3; }
+    # Exit 3: the node left the pool (or the pool cannot be read).
+    _n="$(py - "$BIN_DIR" "$FB_POOL" "$1" "$2" "$SUB_DIR/$1/catalog.json" <<'PYEOF' 2>/dev/null
 import sys
 sys.path.insert(0, sys.argv[1])
-import mksub
+import mkfallback, mksub
 try:
-    c = mksub._load(sys.argv[2])  # current verdicts, not those saved with the catalog
+    pool = mkfallback.load_pool(sys.argv[2])
 except SystemExit:
-    print("nodes:        (saved by an older version; refresh from the subscription menu)")
-    sys.exit(0)
-m = c.get("meta", {})
-print("nodes:        %d (%d supported)" % (len(c["nodes"]), sum(n["recognized"] for n in c["nodes"])))
-if "interval_hours" in m: print("provider hint: refresh every %sh" % m["interval_hours"])
-if "userinfo" in m: print("userinfo:     %s" % m["userinfo"])
+    pool = []
+if not any((e["sub"], e["meta"]["id"]) == (sys.argv[3], sys.argv[4]) for e in pool):
+    sys.exit(3)
+print(next(n["n"] for n in mksub._load(sys.argv[5])["nodes"] if n["id"] == sys.argv[4]))
 PYEOF
-    else
-        echo "nodes:        (not fetched yet; refresh from the subscription menu)"
-    fi
-    _sel="$(cat "$SUB_SELECTED" 2>/dev/null || true)"
-    echo "selected:     ${_sel:-(none)}"
-    echo "hwid:         $([ -s "$SUB_HWID_FILE" ] && echo set || echo unset)"
-    echo "auto refresh: every ${SUB_REFRESH_HOURS}h"
-    echo "user-agent:   $SUB_USER_AGENT"
+)" || { [ $? != 3 ] || { echo "the node left the pool; not switching"; exit 3; }; fatal "the node is no longer in subscription $1"; }
+    _KEEP_FALLBACK=1 _QUIET=1 sub_select "$1" "$_n"
+    echo "switched"
 }
 
 
@@ -3150,11 +4878,13 @@ cmd_uninstall() {
     done
     systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null \
         && fatal "service is still running; refusing to remove its unit"
+    ingress_down                    # the stop hook already did; this covers a killed core
     fw_unlock                       # drop the userspace-core firewall guard, if any
+    rm -rf "$INGRESS_RUN"
     disable_guard_timer
-    systemctl disable --now "$SERVICE_NAME-autoupdate.timer" >/dev/null 2>&1 || true
+    systemctl disable --now "$FB_SERVICE_NAME.timer" "$SERVICE_NAME-autoupdate.timer" >/dev/null 2>&1 || true
     rm -f "$SERVICE_FILE" "$REFRESH_SERVICE_FILE" "$REFRESH_TIMER_FILE" "$ONBOOT_DST" \
-        "$AU_SERVICE_FILE" "$AU_TIMER_FILE"
+        "$FB_SERVICE_FILE" "$FB_TIMER_FILE" "$AU_SERVICE_FILE" "$AU_TIMER_FILE"
     remove_proxy_link
     systemctl daemon-reload 2>/dev/null || true
     c_ylw "Removed service + boot hook. Data kept at $ROOT (delete it manually to purge keys/config)."
@@ -3167,12 +4897,14 @@ cmd_uninstall() {
 cmd="${1:-}"
 if [ $# -ge 1 ]; then shift; fi
 case "$cmd" in
-    ""|_fw-lock|_fw-unlock) : ;;
-    # An automatic update leaves the lock to the installer.
-    _auto-update) need_root ;;
+    ""|_fw-lock|_fw-unlock|_ingress-up|_ingress-down) : ;;
+    # sub-refresh-auto takes the lock only to install each downloaded catalog;
+    # the watchdog's calls never wait for it, and an automatic update leaves it
+    # to the installer.
+    sub-refresh-auto|_fallback-probe|fallback-check|_auto-update) need_root ;;
     # The guard timer's 30 s runs skip a held lock: that operation restarts what it changes.
     _fw-reconcile) need_root; if lock_busy; then exit 0; fi; acquire_lock; recover_transaction ;;
-    _update|install-binary|install-service|boot-recover|sub-refresh-auto)
+    _update|install-binary|install-service|boot-recover|_fallback-apply)
         need_root; acquire_lock; recover_transaction ;;
     *) err "proxy has no command '$cmd': run 'proxy' for the menu"; exit 1 ;;
 esac
@@ -3182,14 +4914,30 @@ case "$cmd" in
     "")           cmd_menu ;;
     # Internal hooks: install.sh, the boot hook, the systemd units and timers.
     # _fw-lock is deliberately fail-closed for sing-box/amnezia-box, while
-    # _fw-unlock is cleanup-only.
+    # _fw-unlock is cleanup-only. _ingress-up never fails a start over the
+    # kernel path: it falls back.
     _update)         cmd_update ;;
     _auto-update)    auto_update ;;
     install-binary)  cmd_install_binary ;;
     install-service) install_service ;;
     boot-recover)    boot_recover ;;
     _fw-reconcile)   fw_reconcile ;;
-    sub-refresh-auto) _AUTO_REFRESH=1 sub_refresh ;;
+    fallback-check)  fallback_check ;;
+    _fallback-probe) _fallback_probe "${1:-}" "${2:-}" "${3:-}" ;;
+    _fallback-apply) _fallback_apply "${1:-}" "${2:-}" "${3:-}" ;;
+    sub-refresh-auto)
+        _AUTO_REFRESH=1
+        ( locked_call sub_migrate ) || exit 1
+        sub_refresh_all ;;
     _fw-lock)        fw_lock ;;
     _fw-unlock)      fw_unlock ;;
+    _ingress-up|_ingress-down)
+        need_root
+        # Outside the host's mount namespace (systemd's sandbox), run again in it.
+        if [ "$(_mount_ns_state)" = private ] && [ -z "${_PU_HOST_MOUNTS:-}" ] && have nsenter \
+            && nsenter --mount="$HOST_MOUNT_NS" -- true 2>/dev/null; then
+            _PU_HOST_MOUNTS=1 exec nsenter --mount="$HOST_MOUNT_NS" -- "$0" "$cmd"
+        fi
+        if [ "$cmd" = _ingress-up ]; then ingress_up
+        else ingress_note_exit; ingress_down; fw_unlock; fi ;;
 esac

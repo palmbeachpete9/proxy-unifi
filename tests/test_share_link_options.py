@@ -113,8 +113,8 @@ class XrayLinks(unittest.TestCase):
 
     def test_engine_choice_accepts_tfo(self):
         with contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(mkxray.ss_engine("ss://%s@example.com:8388?tfo=1" % SS22), "singbox")
-            self.assertEqual(mkxray.ss_engine("ss://%s@example.com:8388?tfo=1" % SS_LEGACY), "xray")
+            self.assertEqual(mkxray.ss_info("ss://%s@example.com:8388?tfo=1" % SS22)[0], "singbox")
+            self.assertEqual(mkxray.ss_info("ss://%s@example.com:8388?tfo=1" % SS_LEGACY)[0], "xray")
 
 
 class SubscriptionVerdicts(unittest.TestCase):

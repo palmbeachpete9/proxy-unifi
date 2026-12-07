@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Menu answers apply to what the menu showed, and menu scratch never outlives
-an action: a refresh between list and answer, a hang-up in the editor, a crash."""
+an action: a refresh between list and answer, another session's change, a
+hang-up in the editor, a crash."""
 
 import json
 import os
@@ -32,28 +33,30 @@ def function(name):
 
 
 FUNCTIONS = "".join(function(name) for name in (
-    "have", "atomic_write", "ensure_run_dir", "on_exit", "cleanup_traps", "scratch_sweep",
-    "sub_list", "sub_show", "sub_shown_node", "sub_select", "awg_secure_dirs",
-    "awg_edit_until_valid", "menu_awg_create",
+    "have", "_uint", "_in_range", "sha256_of", "atomic_write", "ensure_run_dir", "on_exit", "cleanup_traps",
+    "scratch_sweep", "sub_fp", "pool_fp", "menu_still_shown", "sub_valid_id", "sub_list",
+    "sub_show", "sub_shown_node", "sub_select", "awg_secure_dirs", "awg_edit_until_valid",
+    "menu_awg_create",
 ))
 
 PRELUDE = r'''
 set -u
 ROOT="$WORK/root"; ETC_DIR="$ROOT/etc"; SUB_DIR="$ETC_DIR/subscription"
-SUB_CATALOG="$SUB_DIR/catalog.json"
 SUB_SELECTED="$SUB_DIR/selected"; SUB_SELECTED_META="$SUB_DIR/selected.json"
-AWG_DIR="$ETC_DIR/awg"
+FB_POOL="$ETC_DIR/fallback.json"; AWG_DIR="$ETC_DIR/awg"
 AWG_PROFILES_DIR="$AWG_DIR/profiles"; AWG_DRAFT_DIR="$ROOT/.awg-drafts"
 MKSUB="$SRC/mksub.py"; MKAWG="$SRC/mkawg.py"; TAB="$(printf '\t')"
 RUN_DIR=""; TXN_DIR=""; BG_PID=""; EDIT_DRAFT=""; UPDATE_BACKUP=""; GEO_BACKUP=""
+SHOWN_SUB=""; SHOWN_POOL=""
 py() { python3 "$@"; }
 fatal() { echo "FATAL: $*" >&2; exit 9; }
 c_grn() { :; }; c_ylw() { echo "$*"; }; c_red() { echo "$*"; }; err() { :; }
 release_lock() { :; }; txn_rollback() { :; }
-txn_begin() { :; }; txn_commit() { :; }
+txn_begin() { :; }; txn_commit() { :; }; fallback_detach() { :; }
+sub_selected_sub() { :; }; sub_meta_add_sub() { :; }
 cmd_import() { printf '%s\n' "$1" > "$WORK/imported"; }
 cmd_import_json() { echo pool > "$WORK/imported"; }
-mkdir -p "$SUB_DIR" "$ROOT"
+mkdir -p "$SUB_DIR/1" "$ROOT"
 '''
 
 
@@ -67,8 +70,9 @@ class Fixture:
         self.test = test
         self.work = Path(tempfile.mkdtemp())
         test.addCleanup(shutil.rmtree, self.work, True)
-        self.sub = self.work / "root" / "etc" / "subscription"
-        self.sub.mkdir(parents=True)
+        (self.work / "root" / "etc" / "subscription" / "1").mkdir(parents=True)
+        self.sub = self.work / "root" / "etc" / "subscription" / "1"
+        (self.sub / "url.txt").write_text("https://provider.example/sub\n")
 
     def run(self, shell, body, stdin=""):
         script = self.work / "case.sh"
@@ -88,10 +92,10 @@ class NodeChoice(unittest.TestCase):
                 refreshed = catalog(["c.example.com", "a.example.com", "b.example.com"])
                 (f.work / "refreshed.json").write_text(refreshed)
                 done = f.run(shell, r'''
-sub_show >/dev/null
-cp "$WORK/refreshed.json" "$SUB_CATALOG"
-sub_shown_node 2
-sub_select 2 "$_node"
+sub_show 1 >/dev/null
+cp "$WORK/refreshed.json" "$SUB_DIR/1/catalog.json"
+sub_shown_node 1 2
+sub_select 1 2 "$_node"
 ''')
                 self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
                 self.assertIn("@b.example.com:", (f.work / "imported").read_text())
@@ -103,20 +107,67 @@ sub_select 2 "$_node"
                 (f.sub / "catalog.json").write_text(catalog(["a.example.com", "b.example.com"]))
                 (f.work / "refreshed.json").write_text(catalog(["a.example.com", "c.example.com"]))
                 done = f.run(shell, r'''
-sub_show >/dev/null
-cp "$WORK/refreshed.json" "$SUB_CATALOG"
-sub_shown_node 2
-sub_select 2 "$_node"
+sub_show 1 >/dev/null
+cp "$WORK/refreshed.json" "$SUB_DIR/1/catalog.json"
+sub_shown_node 1 2
+sub_select 1 2 "$_node"
 ''')
                 self.assertEqual(done.returncode, 9)
-                self.assertIn("left the subscription", done.stderr)
+                self.assertIn("left subscription 1", done.stderr)
                 self.assertFalse((f.work / "imported").exists())
 
     def test_number_not_in_the_list_shown_is_refused(self):
         f = Fixture(self)
         (f.sub / "catalog.json").write_text(catalog(["a.example.com"]))
-        done = f.run(SHELLS[0], 'sub_show >/dev/null\nsub_shown_node 2 || echo refused\n')
+        done = f.run(SHELLS[0], 'sub_show 1 >/dev/null\nsub_shown_node 1 2 || echo refused\n')
         self.assertIn("refused", done.stdout)
+
+    def test_pool_add_uses_the_node_shown(self):
+        work = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, work, True)
+        shown = json.loads(catalog(["a.example.com", "b.example.com"]))
+        node_b = next(n for n in shown["nodes"] if n["n"] == 2)["id"]
+        (work / "live.json").write_text(catalog(["b.example.com", "a.example.com"]))
+        add = [sys.executable, str(ROOT / "src" / "mkfallback.py"), "add", "--pool",
+               str(work / "pool.json"), "--sub", "1", "--catalog", str(work / "live.json")]
+        done = subprocess.run(add + ["--id", node_b], capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        pool = json.loads((work / "pool.json").read_text())
+        self.assertEqual([entry["meta"]["id"] for entry in pool["nodes"]], [node_b])
+        gone = subprocess.run(add + ["--id", "f" * 64], capture_output=True, text=True)
+        self.assertNotEqual(gone.returncode, 0)
+        self.assertIn("left the subscription", gone.stderr)
+
+
+class ShownStateGuard(unittest.TestCase):
+    def check(self, change):
+        f = Fixture(self)
+        (f.work / "root" / "etc" / "fallback.json").write_text('{"nodes": []}\n')
+        return f.run(SHELLS[0], r'''
+SHOWN_SUB="$(sub_fp 1)"; SHOWN_POOL="$(pool_fp)"
+''' + change + '\nmenu_still_shown && echo applied\n')
+
+    def test_unchanged_state_applies(self):
+        self.assertIn("applied", self.check(":").stdout)
+
+    def test_replaced_subscription_is_refused(self):
+        done = self.check('echo https://other.example/sub > "$SUB_DIR/1/url.txt"')
+        self.assertEqual(done.returncode, 9)
+        self.assertIn("subscription 1 changed", done.stderr)
+
+    def test_removed_subscription_is_refused(self):
+        done = self.check('rm -rf "$SUB_DIR/1"')
+        self.assertEqual(done.returncode, 9)
+
+    def test_changed_pool_is_refused(self):
+        done = self.check('echo \'{"nodes": [1]}\' > "$FB_POOL"')
+        self.assertEqual(done.returncode, 9)
+        self.assertIn("fallback pool changed", done.stderr)
+
+    def test_no_menu_no_check(self):
+        f = Fixture(self)
+        done = f.run(SHELLS[0], 'rm -rf "$SUB_DIR/1"\nmenu_still_shown && echo applied\n')
+        self.assertIn("applied", done.stdout)
 
 
 class Scratch(unittest.TestCase):
@@ -141,7 +192,7 @@ chmod +x "$WORK/editor"
         menu = function("cmd_menu")
         actions = menu[menu.index('case "$sel" in'):menu.index("Invalid selection")]
         self.assertEqual(actions.count("( "), actions.count("( cleanup_traps; "))
-        self.assertGreaterEqual(actions.count("( cleanup_traps; "), 19)
+        self.assertGreaterEqual(actions.count("( cleanup_traps; "), 20)
 
     def test_sweep_removes_only_stale_scratch(self):
         f = Fixture(self)
