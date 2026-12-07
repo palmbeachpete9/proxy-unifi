@@ -93,7 +93,7 @@ def plugin_alias(name):
 def parse_ss(link):
     u, method, password, host, port = shadowsocks_credentials(link)
     query = flat_query(u)
-    reject_unknown_query(query, {"plugin", "uot"} | _TFO_QUERY)
+    reject_unknown_query(query, {"plugin", "uot", "outline"} | _TFO_QUERY)   # outline=1: Outline's marker
     raw = qg(query, "plugin")
     name = ""
     opts = ""

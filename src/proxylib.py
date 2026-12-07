@@ -34,6 +34,15 @@ SS2022_KEY_BYTES = {
 }
 SS2022_MAX_KEYS = 16
 SINGBOX_SS_PLUGINS = ("obfs-local", "simple-obfs", "v2ray-plugin")
+# Pre-2022 Shadowsocks ciphers each core runs, by their canonical names. Stream
+# ciphers (cfb, ctr, rc4-md5, chacha20-ietf) and "none" are not offered: without
+# integrity an active attacker can redirect and read the traffic.
+XRAY_SS_CIPHERS = ("aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305",
+                   "xchacha20-ietf-poly1305")
+SINGBOX_SS_CIPHERS = XRAY_SS_CIPHERS + ("aes-192-gcm",)
+# Xray also accepts these short spellings; sing-box knows only the long names.
+SS_CIPHER_ALIASES = {"chacha20-poly1305": "chacha20-ietf-poly1305",
+                     "xchacha20-poly1305": "xchacha20-ietf-poly1305"}
 
 
 _CONTROL_CHARS = re.compile("[\x00-\x1f\x7f]")
@@ -397,7 +406,18 @@ def shadowsocks_method_password(parsed):
         if decoded and "@" in decoded and ":" in decoded:
             credentials = decoded.rsplit("@", 1)[0]
             method, password = credentials.split(":", 1)
+    # Cores match cipher names case-sensitively (sing-box in lower case only).
+    # SS2022 names stay as written: they must already be exact.
+    if method is not None and not method.lower().startswith("2022-"):
+        method = SS_CIPHER_ALIASES.get(method.lower(), method.lower())
     return method, password
+
+
+def shadowsocks_query_error(parsed):
+    """Why a Shadowsocks link's options cannot be honored, or ""."""
+    if any(key == "prefix" for key, _value in parse_qsl(parsed.query, keep_blank_values=True)):
+        return "Outline's salt prefix ('prefix') is not supported"
+    return ""
 
 
 def shadowsocks_2022_key_info(method, password, allow_xray_compat=True):
@@ -461,7 +481,12 @@ def shadowsocks_engine(method, password, plugin=""):
                 return "", "32-byte AES-128 compatibility keys cannot use a SIP003 plugin", variant
             return "xray", "Xray 32-byte AES-128 compatibility key", variant
         return "singbox", "", variant
-    return ("singbox", "", variant) if plugin else ("xray", "", variant)
+    if not plugin and method in XRAY_SS_CIPHERS:
+        return "xray", "", variant
+    if method in SINGBOX_SS_CIPHERS:
+        return "singbox", "", variant
+    return "", "Shadowsocks cipher %s is not supported (use an AEAD cipher such as " \
+        "aes-256-gcm)" % str(method)[:40], variant
 
 
 def shadowsocks_credentials(link):
@@ -484,6 +509,8 @@ def shadowsocks_credentials(link):
                 die("could not parse shadowsocks server host/port")
     if not method or not password or not host or not port:
         die("could not parse shadowsocks link")
+    if shadowsocks_query_error(parsed):
+        die(shadowsocks_query_error(parsed))
     is_2022, error, _compatibility = shadowsocks_2022_key_info(
         method, password, allow_xray_compat=True)
     if is_2022 and error:
