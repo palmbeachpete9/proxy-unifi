@@ -303,7 +303,8 @@ formats are not currently parsed.
 Each installation creates a random persistent device UUID and sends it as
 `x-hwid` to the subscription origin. The header is not forwarded across a
 cross-origin redirect. The default User-Agent is `Happ/2.0` and can be
-changed from the Subscriptions menu, for all subscriptions or for one. A
+changed from the Subscriptions menu, for all subscriptions or for one: pick
+Happ, INCY or Shadowrocket, or type your own (Custom). A
 persistent systemd timer refreshes every subscription in the background at the
 configured interval; one failing provider keeps its nodes and does not stop the
 others, and downloads never block the menu or the fallback watchdog. After a
@@ -407,7 +408,7 @@ every boot.
 ## Update
 
 The menu's **Updates** entry updates proxy-unifi, the proxy cores (Xray,
-sing-box, AmneziaWG), and the geo files. **Update proxy-unifi now** installs the
+sing-box, AmneziaWG), and the geo files. **Update the proxy-unifi shell** installs the
 newest version of `main` whose
 GitHub tests passed; each update does nothing when you already have it.
 
@@ -420,12 +421,11 @@ and how the last automatic update ended; **View logs** has the details.
 
 To turn them on:
 
-1. Run `proxy` → **20. Updates** → **4. Turn automatic updates on**. The menu
-   confirms `Automatic updates: on.`
+1. Run `proxy` → **20. Updates** → **4. Manage automatic updates** → **1. On**.
+   The menu confirms `Automatic updates: on.`
 2. Check: `proxy` → **15. Check status** shows `updates:   automatic on`.
 
-To turn them off again, choose the same item: it then reads **Turn automatic
-updates off**.
+To turn them off again, choose **2. Off** in the same place.
 
 Every update runs the installer of the version it installs: it checks the
 gateway, backs up the scripts, cores and services, and restores them all if any

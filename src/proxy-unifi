@@ -118,6 +118,8 @@ HOST_MOUNT_NS="/proc/1/ns/mnt"                  # the mount namespace named netn
 
 SUB_USER_AGENT_DEFAULT="Happ/2.0"
 SUB_USER_AGENT_LEGACY_DEFAULT="proxy-unifi/1.1"
+UA_INCY="INCY/3.9.9/Android"                 # INCY/<version>/<platform>, as its docs give it
+UA_SHADOWROCKET="Shadowrocket/2070 CFNetwork/1335.0.3 Darwin/21.6.0"
 # Reset only persisted settings. Request arguments and per-operation flags must
 # survive a reload after waiting for the mutation lock.
 settings_defaults() {
@@ -2936,13 +2938,24 @@ _au_record() {   # <result>
 
 menu_updates() {
     load_settings
-    if [ "$AUTO_UPDATE" = on ]; then _mu_flip=off; else _mu_flip=on; fi
-    echo "Updates (proxy-unifi $(installed_version_text); automatic updates $AUTO_UPDATE):"
-    echo " 1. Update proxy-unifi now (the newest version that passed GitHub's tests)"
+    _mu_branch="$UPDATE_BRANCH"; _mu_commit=unknown; _mu_date=unknown
+    if [ -s "$VERSION_FILE" ] && read -r _mu_b _mu_c < "$VERSION_FILE"; then
+        _mu_branch="$_mu_b"; _mu_commit="$(printf %.7s "$_mu_c")"
+        _mu_date="$(date -r "$VERSION_FILE" '+%Y-%m-%d %H:%M' 2>/dev/null)" || _mu_date=unknown
+    fi
+    echo "Updates:"
+    echo "   Branch: $_mu_branch"
+    echo "   Commit: $_mu_commit"
+    echo "   Last updated: $_mu_date"
+    echo "   Automatic updates: $AUTO_UPDATE"
+    echo
+    echo "Shell updates install only the newest commit that passed the CI checks."
+    echo "Automatic updates also wait 24 h after that commit passed them."
+    echo
+    echo " 1. Update the proxy-unifi shell"
     echo " 2. Update proxy cores"
     echo " 3. Update geo files"
-    echo " 4. Turn automatic updates $_mu_flip (daily around 04:00: proxy-unifi once a"
-    echo "    version passed its tests 24 h ago, then the cores)"
+    echo " 4. Manage automatic updates"
     echo " 5. Version info"
     echo " 0. Back"
     printf 'Choice: '; read -r _mu || true
@@ -2951,7 +2964,16 @@ menu_updates() {
         1) self_update 0 && [ -n "$SU_UPDATED" ] && return 10 ;;
         2) locked_call cmd_update ;;
         3) locked_call cmd_geo_update ;;
-        4) locked_call cmd_set auto-update "$_mu_flip" ;;
+        4) echo "Automatic updates (now $AUTO_UPDATE): daily around 04:00, the shell, then the proxy cores."
+           [ ! -s "$AU_LAST" ] || echo "Last run: $(cat "$AU_LAST")"
+           echo " 1. On"
+           echo " 2. Off"
+           echo " 0. Back"
+           printf 'Choice [Enter = unchanged]: '; read -r _v || true
+           case "${_v:-}" in
+               1) locked_call cmd_set auto-update on ;; 2) locked_call cmd_set auto-update off ;;
+               0) : ;; "") c_ylw "Unchanged." ;; *) c_red "invalid choice" ;;
+           esac ;;
         5) echo "proxy-unifi: $(installed_version_text)"
            if [ -x "$XRAY" ]; then core_version "$XRAY"; else c_ylw "xray-core: not installed"; fi
            if [ -x "$SBIN" ]; then core_version "$SBIN"; else c_ylw "sing-box: not installed"; fi
@@ -3561,10 +3583,12 @@ menu_set_ping() {
     echo "  2. via proxy (HEAD)   - same, HEAD request"
     echo "  3. TCP                - handshake latency to the server"
     echo "  4. ICMP               - echo to the server host"
-    printf 'Choice [Enter = 1]: '
+    echo "  0. Back"
+    printf 'Choice [Enter = unchanged]: '
     read -r _p || true
-    case "${_p:-1}" in
+    case "${_p:-}" in
         1) _m="get" ;; 2) _m="head" ;; 3) _m="tcp" ;; 4) _m="icmp" ;;
+        0) return ;; "") c_ylw "Unchanged."; return ;;
         *) c_red "invalid choice"; return ;;
     esac
     locked_call cmd_set ping "$_m"
@@ -3640,8 +3664,9 @@ menu_wg_settings() {
     echo "  5. LAN route       (current: $LAN_ROUTE)"
     echo "  6. Keepalive       (current: ${WG_KEEPALIVE}s)"
     echo "  7. Log level       (current: $LOGLEVEL)"
+    echo "  0. Back"
     [ "$(current_engine)" != awg ] || echo "     (4 and 5 take effect with Xray and sing-box nodes, not AmneziaWG.)"
-    printf 'Please select a setting for modification [1-7]: '
+    printf 'Choice: '
     read -r _w || true
     echo
     case "${_w:-}" in
@@ -3654,32 +3679,35 @@ menu_wg_settings() {
         4) echo "WireGuard ingress (currently: $INGRESS):"
            echo "  1. kernel     - the gateway's kernel WireGuard hands connections to the core (fast)"
            echo "  2. userspace  - the core's own WireGuard (slower; the fallback if kernel setup fails)"
+           echo "  0. Back"
            printf 'Choice [Enter = unchanged]: '; read -r _v || true
            case "${_v:-}" in
                1) locked_call cmd_set ingress kernel ;; 2) locked_call cmd_set ingress userspace ;;
-               "") c_ylw "Unchanged." ;; *) c_red "invalid choice" ;;
+               0) : ;; "") c_ylw "Unchanged." ;; *) c_red "invalid choice" ;;
            esac ;;
         5) echo "LAN route (currently: $LAN_ROUTE):"
            echo "  1. on   - Policy Table traffic to the VPN client reaches the core without WireGuard"
            echo "            (kernel ingress only; UniFi's firewall sees pu-lr0 as its egress interface)"
            echo "  2. off  - that traffic is encrypted into the WireGuard tunnel as before"
+           echo "  0. Back"
            printf 'Choice [Enter = unchanged]: '; read -r _v || true
            case "${_v:-}" in
                1) locked_call cmd_set lan-route on ;; 2) locked_call cmd_set lan-route off ;;
-               "") c_ylw "Unchanged." ;; *) c_red "invalid choice" ;;
+               0) : ;; "") c_ylw "Unchanged." ;; *) c_red "invalid choice" ;;
            esac ;;
         6) printf 'Keepalive seconds the UniFi VPN client sends (0 = off) [%s]: ' "$WG_KEEPALIVE"; read -r _v || true
            if [ -n "${_v:-}" ]; then locked_call cmd_set keepalive "$_v"; else c_ylw "Unchanged."; fi ;;
         7) echo "Core log level (currently: $LOGLEVEL):"
            echo "  1. debug"; echo "  2. info"; echo "  3. warning"; echo "  4. error"; echo "  5. none"
+           echo "  0. Back"
            printf 'Choice [Enter = unchanged]: '; read -r _v || true
            case "${_v:-}" in
                1) locked_call cmd_set loglevel debug ;; 2) locked_call cmd_set loglevel info ;;
                3) locked_call cmd_set loglevel warning ;; 4) locked_call cmd_set loglevel error ;;
                5) locked_call cmd_set loglevel none ;;
-               "") c_ylw "Unchanged." ;; *) c_red "invalid choice" ;;
+               0) : ;; "") c_ylw "Unchanged." ;; *) c_red "invalid choice" ;;
            esac ;;
-        0|"") c_ylw "Cancelled." ;;
+        0|"") : ;;
         *) c_red "invalid choice" ;;
     esac
 }
@@ -3744,9 +3772,10 @@ awg_choose() {
     rm -f "$_awg_choose_map"
     awg_list "$_awg_choose_map" || return 1
     [ -s "$_awg_choose_map" ] || return 1
+    echo "  0. Back"
     echo
     printf '%s' "$_awg_choose_prompt"; read -r _awg_index || true
-    case "${_awg_index:-}" in ""|*[!0-9]*) c_ylw "Cancelled."; return 1 ;; esac
+    case "${_awg_index:-}" in ""|0|*[!0-9]*) c_ylw "Cancelled."; return 1 ;; esac
     AWG_CHOICE_ID="$(awk -v n="$_awg_index" 'NR == n { print; exit }' "$_awg_choose_map")"
     [ -n "$AWG_CHOICE_ID" ] || { c_red "No profile #$_awg_index."; return 1; }
     awg_resolve "$AWG_CHOICE_ID" "$_awg_choose_mode"
@@ -4074,10 +4103,12 @@ fallback_ask_timing() {
     echo " 2. Balanced  check every 20 s, offline after 3 failed checks (~1 min), online after 5 good ones"
     echo " 3. Relaxed   check every 60 s, offline after 3 failed checks (~3 min), online after 5 good ones"
     echo " 4. Custom"
+    echo " 0. Back"
     printf 'Choice [Enter = 2]: '
     read -r _tc || true
     _tt=5
     case "${_tc:-2}" in
+        0) return 1 ;;
         1) _ti=10; _td=3; _tu=3 ;;
         2) _ti=20; _td=3; _tu=5 ;;
         3) _ti=60; _td=3; _tu=5 ;;
@@ -4096,9 +4127,10 @@ fallback_pick_node() {   # <pool file> <position>
         sub_pick || return 1
         _fid="$_id"
         sub_show "$_fid" "$1"
+        echo "  0. Back"
         printf 'Node number (Enter = cancel): '
         read -r _fn || true
-        [ -n "${_fn:-}" ] || return 1
+        case "${_fn:-}" in ""|0) return 1 ;; esac
         sub_shown_node "$_fid" "$_fn" || { c_red "Enter the number of a node in the list."; continue; }
         if py "$MKFALLBACK" add --pool "$1" --sub "$_fid" --catalog "$RUN_DIR/shown-$_fid.json" \
                 --id "$_node" --position "$2"; then
@@ -4289,8 +4321,8 @@ menu_sub() {
     case "${_s:-0}" in
         1) fallback_confirm_manual || return 0
            sub_pick || return 0
-           sub_show "$_id"; echo; printf 'Node number to select: '; read -r _n || true
-           if [ -z "${_n:-}" ]; then c_ylw "Cancelled."
+           sub_show "$_id"; echo "  0. Back"; echo; printf 'Node number to select: '; read -r _n || true
+           if [ -z "${_n:-}" ] || [ "$_n" = 0 ]; then c_ylw "Cancelled."
            elif sub_shown_node "$_id" "$_n"; then locked_call sub_select "$_id" "$_n" "$_node"
            else c_red "No node #$_n in the list shown."; fi ;;
         2) sub_pick || return 0
@@ -4308,19 +4340,50 @@ menu_sub() {
         6) sub_refresh_all ;;
         7) printf 'Refresh interval in hours [%s]: ' "$SUB_REFRESH_HOURS"; read -r _h || true
            if [ -n "${_h:-}" ]; then locked_call sub_set_interval "$_h"; else c_ylw "Unchanged."; fi ;;
-        8) printf 'Subscription number, or d for the default (now %s): ' "$SUB_USER_AGENT"; read -r _w || true
-           case "${_w:-}" in
-               "") c_ylw "Cancelled." ;;
-               d|D) printf 'Default User-Agent [%s]: ' "$SUB_USER_AGENT"; read -r _ua || true
-                    if [ -n "${_ua:-}" ]; then locked_call sub_set_user_agent "$_ua"; else c_ylw "Unchanged."; fi ;;
-               *) sub_valid_id "$_w" || { c_red "no subscription $_w"; return 0; }
-                  SHOWN_SUB="$(sub_fp "$_w")"
-                  printf 'User-Agent for subscription %s [%s] (Enter = the default): ' "$_w" "$(sub_ua "$_w")"
-                  read -r _ua || true
-                  locked_call sub_set_ua "$_w" "${_ua:-}" ;;
+        8) echo "User-Agent sent when downloading subscriptions:"
+           echo " 1. All subscriptions (now $SUB_USER_AGENT)"
+           echo " 2. One subscription"
+           echo " 0. Back"
+           printf 'Choice: '; read -r _w || true
+           echo
+           case "${_w:-0}" in
+               1) if ua_choose "User-Agent for all subscriptions" "$SUB_USER_AGENT"; then
+                      locked_call sub_set_user_agent "$_ua"
+                  fi ;;
+               2) sub_pick || return 0
+                  if ua_choose "User-Agent for subscription $_id" "$(sub_ua "$_id")" "$SUB_USER_AGENT"; then
+                      locked_call sub_set_ua "$_id" "$_ua"
+                  fi ;;
+               0) : ;;
+               *) c_red "invalid choice" ;;
            esac ;;
         0|"") : ;;
         *) c_red "invalid choice" ;;
+    esac
+}
+
+# Choose a User-Agent; sets _ua (empty: the subscription uses the default
+# again, offered as 5 when <default> is given). 1 = back or unchanged.
+ua_choose() {   # <title> <current> [default]
+    echo "$1 (now $2):"
+    echo " 1. Happ          $SUB_USER_AGENT_DEFAULT"
+    echo " 2. INCY          $UA_INCY"
+    echo " 3. Shadowrocket  $UA_SHADOWROCKET"
+    echo " 4. Custom"
+    [ -z "${3:-}" ] || echo " 5. The default ($3)"
+    echo " 0. Back"
+    printf 'Choice [Enter = unchanged]: '; read -r _uc || true
+    case "${_uc:-}" in
+        1) _ua="$SUB_USER_AGENT_DEFAULT" ;;
+        2) _ua="$UA_INCY" ;;
+        3) _ua="$UA_SHADOWROCKET" ;;
+        4) printf 'User-Agent: '; read -r _ua || true
+           [ -n "${_ua:-}" ] || { c_ylw "Unchanged."; return 1; } ;;
+        5) [ -n "${3:-}" ] || { c_red "invalid choice"; return 1; }
+           _ua="" ;;
+        0) return 1 ;;
+        "") c_ylw "Unchanged."; return 1 ;;
+        *) c_red "invalid choice"; return 1 ;;
     esac
 }
 
@@ -4424,9 +4487,10 @@ sub_choose() {
     if [ "$(printf '%s\n' "$_ids" | wc -l | tr -d ' ')" = 1 ]; then sub_fp "$_ids"; return 0; fi
     _fps="$(for _i in $_ids; do sub_fp "$_i"; done)"
     sub_summary >&2
+    echo "  0. Back" >&2
     printf 'Subscription number: ' >&2
     read -r _sc || true
-    [ -n "${_sc:-}" ] || { c_ylw "Cancelled." >&2; return 1; }
+    case "${_sc:-}" in ""|0) c_ylw "Cancelled." >&2; return 1 ;; esac
     case "$_sc" in *[!0-9]*) c_red "no subscription $_sc" >&2; return 1 ;; esac
     printf '%s\n' "$_fps" | grep "^$_sc " || { c_red "no subscription $_sc" >&2; return 1; }
 }

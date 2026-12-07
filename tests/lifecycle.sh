@@ -567,11 +567,25 @@ grep -q 'proxy-unifi _auto-update$' "$T/proxy-unifi-autoupdate.service"
 [ -f "$STATE/enabled_proxy-unifi-autoupdate_timer" ]
 run_cli _auto-update
 [ ! -e "$T/root/auto-update.last" ]
-printf '20\n4\n\n0\n' | menu_input >/dev/null
+printf '20\n0\n' | menu_input > "$T/updates.out"
+grep -q '^   Branch: ' "$T/updates.out"
+grep -q '^   Commit: ' "$T/updates.out"
+grep -q '^   Last updated: ' "$T/updates.out"
+grep -q '^ 1. Update the proxy-unifi shell$' "$T/updates.out"
+grep -q '^ 4. Manage automatic updates$' "$T/updates.out"
+printf '20\n4\n\n\n0\n' | menu_input >/dev/null     # Enter keeps the setting
+grep -q '^AUTO_UPDATE="off"' "$T/root/etc/settings.env"
+printf '20\n4\n1\n\n0\n' | menu_input >/dev/null
 grep -q '^AUTO_UPDATE="on"' "$T/root/etc/settings.env"
 menu_status | grep -q '^updates:   automatic on'
-printf '20\n4\n\n0\n' | menu_input >/dev/null
+printf '20\n4\n2\n\n0\n' | menu_input >/dev/null
 grep -q '^AUTO_UPDATE="off"' "$T/root/etc/settings.env"
+# Every submenu offers 0. Back, and 0 changes nothing.
+for _keys in '2' '2\n1' '3' '4' '9' '11' '20' '2\n8' '2\n8\n1' '9\n4' '9\n5' '9\n7' '20\n4' '3\n5'; do
+    printf '%b\n0\n\n0\n' "$_keys" | menu_input > "$T/back.out" 2>&1
+    grep -q '^ *0\. Back$' "$T/back.out" || { echo "no 0. Back after: $_keys"; exit 1; }
+done
+grep -q '^PING_MODE="get"' "$T/root/etc/settings.env"
 # Keepalive and log level are in the WireGuard settings menu.
 printf '9\n6\n30\n\n0\n' | menu_input >/dev/null
 grep -q '^WG_KEEPALIVE="30"' "$T/root/etc/settings.env"
@@ -615,10 +629,19 @@ printf '2\n4\n1\ny\n\n0\n' | menu_input >/dev/null 2>&1
 [ ! -e "$T/root/etc/subscription/1" ] && [ -d "$T/root/etc/subscription/2" ]
 [ -s "$T/root/etc/subscription/selected.json" ]
 # a per-subscription User-Agent, then back to the default
-printf '2\n8\n2\nv2rayN/7\n\n0\n' | menu_input >/dev/null 2>&1
+printf '2\n8\n2\n4\nv2rayN/7\n\n0\n' | menu_input >/dev/null 2>&1
 [ "$(cat "$T/root/etc/subscription/2/ua")" = v2rayN/7 ]
-printf '2\n8\n2\n\n\n0\n' | menu_input >/dev/null 2>&1
+printf '2\n8\n2\n5\n\n0\n' | menu_input >/dev/null 2>&1
 [ ! -e "$T/root/etc/subscription/2/ua" ]
+# the default from the list of known clients, Enter keeps it
+printf '2\n8\n1\n2\n\n0\n' | menu_input >/dev/null 2>&1
+grep -q '^SUB_USER_AGENT="INCY/' "$T/root/etc/settings.env"
+printf '2\n8\n1\n\n\n0\n' | menu_input >/dev/null 2>&1
+grep -q '^SUB_USER_AGENT="INCY/' "$T/root/etc/settings.env"
+printf '2\n8\n1\n3\n\n0\n' | menu_input >/dev/null 2>&1
+grep -q '^SUB_USER_AGENT="Shadowrocket/' "$T/root/etc/settings.env"
+printf '2\n8\n1\n1\n\n0\n' | menu_input >/dev/null 2>&1
+grep -q '^SUB_USER_AGENT="Happ/2.0"' "$T/root/etc/settings.env"
 # Refreshing all with no network: the failure is recorded, the catalog kept,
 # and downloads never hold the lock (the stub fetch below takes 3 s).
 cp "$T/root/bin/mksub.py" "$T/mksub.real"
