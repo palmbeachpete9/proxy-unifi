@@ -56,4 +56,6 @@ jobs:
           PROXY_UNIFI_QUICK: ${{ env.FULL != 'true' && '1' || '' }}
           # The kernel WireGuard ingress lab needs root; the full run allows sudo.
           PROXY_UNIFI_LAB: ${{ env.FULL == 'true' && '1' || '' }}
+          # Read-only (permissions above): the engine download's GitHub API call.
+          GH_API_TOKEN: ${{ github.token }}
         run: tests/run.sh ${{ matrix.python-version == '3.14' && '--download' || '' }}
