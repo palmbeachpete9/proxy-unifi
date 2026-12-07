@@ -586,6 +586,23 @@ for _keys in '2' '2\n1' '3' '4' '9' '11' '20' '2\n8' '2\n8\n1' '9\n4' '9\n5' '9\
     grep -q '^ *0\. Back$' "$T/back.out" || { echo "no 0. Back after: $_keys"; exit 1; }
 done
 grep -q '^PING_MODE="get"' "$T/root/etc/settings.env"
+# A submenu opens on a clean screen, without the main menu above it; other
+# entries print below the main menu.
+for _keys in 2 3 4 9 11 20 15; do
+    printf '%s\n0\n\n0\n' "$_keys" | menu_input > "$T/screen.out" 2>&1
+    python3 - "$T/screen.out" "$_keys" <<'PY'
+import sys
+out, key = open(sys.argv[1]).read(), sys.argv[2]
+start = out.index("Please enter your selection")
+end = out.find("0. Back", start) if key != "15" else out.index("Press Enter", start)
+shown = out[start:end]
+if key == "15":
+    assert "\033[2J" not in shown, "status cleared the screen"
+else:
+    assert "\033[2J" in shown, "submenu %s did not clear the screen" % key
+    assert "Exit menu" not in shown[shown.rindex("\033[2J"):], key
+PY
+done
 # Keepalive and log level are in the WireGuard settings menu.
 printf '9\n6\n30\n\n0\n' | menu_input >/dev/null
 grep -q '^WG_KEEPALIVE="30"' "$T/root/etc/settings.env"
@@ -795,7 +812,7 @@ menu_status | grep -q '^fallback:  off'
 # order, Balanced, return to higher priority, turn it on. Turning on applies
 # the highest-priority node that answers.
 printf '3\n0\n' | menu_input > "$T/fb-menu.out" 2>&1
-grep -q '^Fallback: off — balanced (every 20 s' "$T/fb-menu.out"
+grep -q 'Fallback: off — balanced (every 20 s' "$T/fb-menu.out"
 grep -q '^ 8. Turn fallback on/off$' "$T/fb-menu.out"
 printf '3\n1\n2\n2\n1\n\n2\ny\ny\n\n0\n' | menu_input > "$T/fb-wizard.out" 2>&1
 grep -q '^FALLBACK="on"' "$T/root/etc/settings.env"
