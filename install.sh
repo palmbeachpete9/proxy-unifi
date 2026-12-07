@@ -12,7 +12,7 @@ set -eu
 umask 077
 
 PROJECT_REPO="palmbeachpete9/proxy-unifi"
-# The branch this installer belongs to (experimental's says experimental).
+# The branch this installer belongs to.
 # PROXY_UNIFI_COMMIT pins the run to one commit of it, as the CLI's updates do.
 BRANCH="${PROXY_UNIFI_BRANCH:-main}"
 REPO_RAW="${PROXY_UNIFI_RAW:-https://raw.githubusercontent.com/$PROJECT_REPO/$BRANCH}"
