@@ -39,7 +39,7 @@ from urllib.parse import urlsplit, unquote, parse_qsl, urlencode, urlunsplit
 from proxylib import (die, display_width, dispatch_subcommand, is_non_public_host,
                       terminal_emoji_fallback,
                       nested_too_deep, xray_outbound_servers,
-                      shadowsocks_method_password, shadowsocks_engine)
+                      shadowsocks_method_password, shadowsocks_engine, shadowsocks_query_error)
 from mkjson import sanitize_provider, validate_profile
 import mksingbox
 import mkxray
@@ -314,6 +314,8 @@ def _ss_engine(parsed):
     method, password = shadowsocks_method_password(parsed)
     if not method or not password:
         return "", "unparseable Shadowsocks credentials", ""
+    if shadowsocks_query_error(parsed):
+        return "", shadowsocks_query_error(parsed), ""
     return shadowsocks_engine(method, password, plugin)
 
 
