@@ -357,7 +357,7 @@ def parse_trojan(link):
 
 def _ss_plugin_name(parsed):
     query = flat_query(parsed)
-    reject_unknown_query(query, {"plugin", "uot", "tfo", "fastopen"})
+    reject_unknown_query(query, {"plugin", "uot", "tfo", "fastopen", "outline"})   # outline=1: Outline's marker
     return qg(query, "plugin").split(";", 1)[0] or None
 
 
@@ -374,8 +374,12 @@ def ss_info(link):
 def parse_ss(link):
     parsed, method, password, host, port = shadowsocks_credentials(link)
     # SIP003-plugin Shadowsocks is handled by sing-box, never by xray.
-    if _ss_plugin_name(parsed):
+    plugin = _ss_plugin_name(parsed)
+    if plugin:
         die("shadowsocks SIP003 plugin links are handled by sing-box, not xray")
+    engine, reason, _variant = shadowsocks_engine(method, password)
+    if engine != "xray":
+        die(reason or "this Shadowsocks link is handled by sing-box, not xray")
     server = {"address": host, "port": port, "method": method, "password": password}
     query = flat_query(parsed)
     if _q_bool(query, "uot"):
