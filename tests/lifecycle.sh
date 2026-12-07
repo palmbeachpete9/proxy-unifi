@@ -588,13 +588,15 @@ done
 grep -q '^PING_MODE="get"' "$T/root/etc/settings.env"
 # A submenu opens on a clean screen, without the main menu above it; other
 # entries print below the main menu.
-for _keys in 2 3 4 9 11 20 15; do
-    printf '%s\n0\n\n0\n' "$_keys" | menu_input > "$T/screen.out" 2>&1
+for _keys in 1 2 3 4 9 11 20 15; do
+    if [ "$_keys" = 1 ]; then _back=''; else _back=0; fi     # 1 asks for a link: Enter
+    printf '%s\n%s\n\n0\n' "$_keys" "$_back" | menu_input > "$T/screen.out" 2>&1
     python3 - "$T/screen.out" "$_keys" <<'PY'
 import sys
 out, key = open(sys.argv[1]).read(), sys.argv[2]
 start = out.index("Please enter your selection")
-end = out.find("0. Back", start) if key != "15" else out.index("Press Enter", start)
+ends = {"1": "Paste proxy link", "15": "Press Enter"}
+end = out.index(ends.get(key, "0. Back"), start)
 shown = out[start:end]
 if key == "15":
     assert "\033[2J" not in shown, "status cleared the screen"
