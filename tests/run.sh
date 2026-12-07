@@ -2447,6 +2447,14 @@ find_awg() {
     fi
 }
 
+# GitHub refuses a busy runner with a 403, which plain --retry does not repeat.
+engine_get() {   # <max seconds> <url> <file> [curl option]...
+    _eg_time="$1"; _eg_url="$2"; _eg_file="$3"; shift 3
+    curl -fsSL --connect-timeout 15 --max-time "$_eg_time" --retry 3 --retry-all-errors \
+        --retry-delay 5 "$@" "$_eg_url" -o "$_eg_file" \
+        || { echo "  download failed: $_eg_url"; return 1; }
+}
+
 download_engines() {
     mkdir -p "$CACHE"
     _os="$(uname -s | tr '[:upper:]' '[:lower:]')"; _m="$(uname -m)"
@@ -2456,26 +2464,23 @@ download_engines() {
     _xtag="$(sed -n 's/^XRAY_MIN_SAFE_TAG="\([^"]*\)"/\1/p' "$SRC/proxy-unifi")"
     [ -n "$_xtag" ] || return 1
     _xurl="https://github.com/XTLS/Xray-core/releases/download/${_xtag}/Xray-${_xos}-${_xa}.zip"
-    curl -fsSL --connect-timeout 15 --max-time 300 --retry 3 "$_xurl" -o "$CACHE/x.zip" \
-        && curl -fsSL --connect-timeout 15 --max-time 60 --retry 3 "$_xurl.dgst" -o "$CACHE/x.dgst" \
-        || return 1
+    engine_get 300 "$_xurl" "$CACHE/x.zip" && engine_get 60 "$_xurl.dgst" "$CACHE/x.dgst" || return 1
     _xwant="$(awk -F'= ' 'tolower($1)~/sha2-256/{print tolower($2)}' "$CACHE/x.dgst" | tr -d ' \r' | head -1)"
     [ -n "$_xwant" ] && [ "$(sha256_of "$CACHE/x.zip")" = "$_xwant" ] || return 1
     unzip -oq "$CACHE/x.zip" -d "$CACHE" && chmod +x "$CACHE/xray" \
         && "$CACHE/xray" version >/dev/null 2>&1 || return 1
     # The release the installer pins; one API call carries its asset digests.
+    # CI passes its read-only token: the anonymous API limit is per address.
     _tag="$(sed -n 's/^SINGBOX_TAG="\([^"]*\)"/\1/p' "$SRC/proxy-unifi")"; _v="${_tag#v}"
     [ -n "$_v" ] || return 1
-    curl -fsSL --connect-timeout 15 --max-time 60 --retry 3 \
-        "https://api.github.com/repos/SagerNet/sing-box/releases/tags/$_tag" -o "$CACHE/sb-release.json" \
-        || return 1
+    engine_get 60 "https://api.github.com/repos/SagerNet/sing-box/releases/tags/$_tag" \
+        "$CACHE/sb-release.json" ${GH_API_TOKEN:+-H "Authorization: Bearer $GH_API_TOKEN"} || return 1
     echo "  downloading sing-box $_tag ($_sos-$_sa) ..."
     _sbdir="$CACHE/sing-box-${_v}-${_sos}-${_sa}"
     rm -rf "$_sbdir"
     _sbname="sing-box-${_v}-${_sos}-${_sa}.tar.gz"
-    curl -fsSL --connect-timeout 15 --max-time 300 --retry 3 \
-        "https://github.com/SagerNet/sing-box/releases/download/${_tag}/${_sbname}" -o "$CACHE/sb.tgz" \
-        || return 1
+    engine_get 300 "https://github.com/SagerNet/sing-box/releases/download/${_tag}/${_sbname}" \
+        "$CACHE/sb.tgz" || return 1
     _sbwant="$(python3 - "$CACHE/sb-release.json" "$_sbname" <<'PY'
 import json,sys
 for asset in json.load(open(sys.argv[1],encoding="utf-8")).get("assets",[]):
@@ -2499,9 +2504,8 @@ PY
     _awant="$(sed -n "/^awg_core_sha256() {/,/^}/s/^ *$_sa) echo \"\([0-9a-f]*\)\".*/\1/p" "$SRC/proxy-unifi")"
     _aname="proxy-unifi-amnezia-box-${_av}-linux-${_sa}"
     echo "  downloading AmneziaWG core $_av ($_sa) ..."
-    curl -fsSL --connect-timeout 15 --max-time 300 --retry 3 \
-        "https://github.com/palmbeachpete9/proxy-unifi/releases/download/awg-core-v${_av}/${_aname}.tar.gz" \
-        -o "$CACHE/awg.tgz" || return 1
+    engine_get 300 "https://github.com/palmbeachpete9/proxy-unifi/releases/download/awg-core-v${_av}/${_aname}.tar.gz" \
+        "$CACHE/awg.tgz" || return 1
     [ -n "$_awant" ] && [ "$(sha256_of "$CACHE/awg.tgz")" = "$_awant" ] \
         && tar xzf "$CACHE/awg.tgz" -C "$CACHE" \
         && cp "$CACHE/$_aname/amnezia-box" "$CACHE/amnezia-box.new" \
