@@ -2,7 +2,7 @@
 # install.sh - installer for proxy-unifi on UniFi Cloud Gateways / UniFi OS devices.
 #
 # Usage (on the gateway, via SSH as root):
-#   curl -fsSL https://raw.githubusercontent.com/palmbeachpete9/proxy-unifi/experimental/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/palmbeachpete9/proxy-unifi/main/install.sh | sh
 # or, from a local clone:
 #   ./install.sh
 #
@@ -12,9 +12,9 @@ set -eu
 umask 077
 
 PROJECT_REPO="palmbeachpete9/proxy-unifi"
-# The branch this installer belongs to (main's says main). PROXY_UNIFI_COMMIT
-# pins the run to one commit of it, as the CLI's updates do.
-BRANCH="${PROXY_UNIFI_BRANCH:-experimental}"
+# The branch this installer belongs to (experimental's says experimental).
+# PROXY_UNIFI_COMMIT pins the run to one commit of it, as the CLI's updates do.
+BRANCH="${PROXY_UNIFI_BRANCH:-main}"
 REPO_RAW="${PROXY_UNIFI_RAW:-https://raw.githubusercontent.com/$PROJECT_REPO/$BRANCH}"
 ROOT="/data/proxy-unifi"
 BIN_DIR="$ROOT/bin"

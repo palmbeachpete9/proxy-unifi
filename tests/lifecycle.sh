@@ -231,7 +231,13 @@ PY
 LINK='vless://b831381d-6324-4d53-ad4f-8cda48b30811@1.1.1.1:443?security=none&type=tcp#test'
 printf '1\n%s\n\n0\n' "$LINK" | menu_input >/dev/null
 [ -s "$T/root/etc/config.json" ] || exit 1
-# A fresh install runs everything that is fast by default.
+# A fresh install from main leaves the kernel path and LAN route off; the rest
+# of this test turns them on from the menu, as a user would.
+grep -q '^INGRESS="userspace"$' "$T/root/etc/settings.env"
+grep -q '^LAN_ROUTE="off"$' "$T/root/etc/settings.env"
+grep -q '^ExecStart=.*/xray run -config [^ ]*/config.json$' "$T/proxy-unifi.service"
+printf '9\n4\nkernel\n\n0\n' | menu_input >/dev/null
+printf '9\n5\non\n\n0\n' | menu_input >/dev/null
 grep -q '^INGRESS="kernel"$' "$T/root/etc/settings.env"
 grep -q '^LAN_ROUTE="on"$' "$T/root/etc/settings.env"
 [ -s "$T/root/etc/link.txt" ] || exit 1
@@ -239,7 +245,7 @@ grep -q '^LAN_ROUTE="on"$' "$T/root/etc/settings.env"
 [ ! -e "$T/root/.lock" ] || exit 1
 CONFIG_HASH="$(hash_file "$T/root/etc/config.json")"
 LINK_HASH="$(hash_file "$T/root/etc/link.txt")"
-# Xray runs behind kernel WireGuard by default: the unit builds the path before
+# Xray runs behind kernel WireGuard once it is on: the unit builds the path before
 # the core starts and the core loads its overlay last.
 grep -q '^ExecStartPre=+.*/proxy-unifi _ingress-up$' "$T/proxy-unifi.service"
 grep -q '^ExecStopPost=-+.*/proxy-unifi _ingress-down$' "$T/proxy-unifi.service"

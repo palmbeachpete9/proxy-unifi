@@ -26,7 +26,7 @@ firmware upgrades via [unifi-common](https://github.com/unifi-utilities/unifi-co
 SSH into your gateway as `root` and run:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/palmbeachpete9/proxy-unifi/experimental/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/palmbeachpete9/proxy-unifi/main/install.sh | sh
 ```
 
 After the script finishes the installation, run `proxy` for the management menu:
@@ -67,8 +67,10 @@ selected profile.
 
 ## Kernel WireGuard ingress (Xray and sing-box)
 
-For Xray and sing-box links and Xray JSON profiles, the gateway's kernel
-terminates the UniFi VPN Client's WireGuard by default; the core no longer does it. Xray's own WireGuard
+For Xray and sing-box links and Xray JSON profiles, the gateway's kernel can
+terminate the UniFi VPN Client's WireGuard instead of the core. This mode is off
+on `main` (it is the default on `experimental`): turn it on in `proxy` →
+WireGuard settings → Ingress (`kernel`). Xray's own WireGuard
 decrypts in userspace, one packet at a time: on a UCG-Ultra that held the tunnel
 near 35 Mbit/s while the proxy outbound alone reached ~350 Mbit/s. On the same
 gateway, the kernel path measured ~180 Mbit/s at half the CPU.
@@ -97,7 +99,7 @@ its WireGuard endpoint. AmneziaWG profiles keep their own WireGuard.
 - **Private addresses:** as with Xray's WireGuard inbound, direct (freedom) routes
   refuse private and loopback targets for tunnel clients. sing-box configs have
   no direct route: everything goes to the proxy.
-- **LAN route (on by default):** in the menu under WireGuard settings. LAN traffic that a Policy Table route sends to this
+- **LAN route (off by default; needs the kernel ingress):** in the menu under WireGuard settings. LAN traffic that a Policy Table route sends to this
   VPN Client is routed into a second proxy-unifi veth pair instead of being
   encrypted, and
   reaches the core without both WireGuard passes, in full-size packets. UniFi still processes it first: its
@@ -380,7 +382,7 @@ step, the tunnel's health check included, fails. Running the install command
 again does the same by hand:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/palmbeachpete9/proxy-unifi/experimental/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/palmbeachpete9/proxy-unifi/main/install.sh | sh
 ```
 
 Remote installer files are pinned to one immutable GitHub commit for each run.
