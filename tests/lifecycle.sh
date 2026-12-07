@@ -577,7 +577,12 @@ printf '9\n6\n30\n\n0\n' | menu_input >/dev/null
 grep -q '^WG_KEEPALIVE="30"' "$T/root/etc/settings.env"
 printf '9\n6\n99999999\n\n0\n' | menu_input >/dev/null 2>&1
 grep -q '^WG_KEEPALIVE="30"' "$T/root/etc/settings.env"
-printf '9\n7\ninfo\n\n0\n' | menu_input >/dev/null
+printf '9\n7\n2\n\n0\n' | menu_input >/dev/null
+grep -q '^LOGLEVEL="info"' "$T/root/etc/settings.env"
+printf '9\n7\n\n\n0\n' | menu_input >/dev/null      # Enter keeps the level
+grep -q '^LOGLEVEL="info"' "$T/root/etc/settings.env"
+printf '9\n7\n6\n\n0\n' | menu_input > "$T/loglevel.out" 2>&1
+grep -q 'invalid choice' "$T/loglevel.out"
 grep -q '^LOGLEVEL="info"' "$T/root/etc/settings.env"
 
 # Several subscriptions: choose the subscription, then the node. A second one

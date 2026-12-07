@@ -3670,8 +3670,15 @@ menu_wg_settings() {
            esac ;;
         6) printf 'Keepalive seconds the UniFi VPN client sends (0 = off) [%s]: ' "$WG_KEEPALIVE"; read -r _v || true
            if [ -n "${_v:-}" ]; then locked_call cmd_set keepalive "$_v"; else c_ylw "Unchanged."; fi ;;
-        7) printf 'Core log level, debug|info|warning|error|none [%s]: ' "$LOGLEVEL"; read -r _v || true
-           if [ -n "${_v:-}" ]; then locked_call cmd_set loglevel "$_v"; else c_ylw "Unchanged."; fi ;;
+        7) echo "Core log level (currently: $LOGLEVEL):"
+           echo "  1. debug"; echo "  2. info"; echo "  3. warning"; echo "  4. error"; echo "  5. none"
+           printf 'Choice [Enter = unchanged]: '; read -r _v || true
+           case "${_v:-}" in
+               1) locked_call cmd_set loglevel debug ;; 2) locked_call cmd_set loglevel info ;;
+               3) locked_call cmd_set loglevel warning ;; 4) locked_call cmd_set loglevel error ;;
+               5) locked_call cmd_set loglevel none ;;
+               "") c_ylw "Unchanged." ;; *) c_red "invalid choice" ;;
+           esac ;;
         0|"") c_ylw "Cancelled." ;;
         *) c_red "invalid choice" ;;
     esac
