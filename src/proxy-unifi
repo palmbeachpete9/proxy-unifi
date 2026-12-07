@@ -3486,8 +3486,9 @@ EOF
 # Interactive menu (shown when `proxy` is run with no arguments)
 # --------------------------------------------------------------------------
 pause() { printf '\n'; printf 'Press Enter to return to the menu...'; read -r _ || true; }
-# A [y/N] answer: y or yes in any case.
+# [y/N] questions ask is_yes, [Y/n] ones is_no: y/yes and n/no in any case.
 is_yes() { case "${1:-}" in [yY]|[yY][eE][sS]) return 0 ;; *) return 1 ;; esac; }
+is_no() { case "${1:-}" in [nN]|[nN][oO]) return 0 ;; *) return 1 ;; esac; }
 # Home and erase the screen, keeping the terminal's scrollback (clear drops it).
 clear_screen() { printf '\033[H\033[2J'; }
 
@@ -3935,7 +3936,7 @@ awg_edit_until_valid() {
         if py "$MKAWG" validate --file "$_awg_draft" >/dev/null; then return 0; fi
         printf 'Reopen the editor and correct the profile? [Y/n]: '
         read -r _awg_retry || true
-        case "${_awg_retry:-y}" in y|Y|yes|YES) : ;; *) return 1 ;; esac
+        if is_no "${_awg_retry:-}"; then return 1; fi
     done
 }
 
@@ -4167,14 +4168,15 @@ fallback_wizard() {
     fallback_ask_timing || { c_ylw "Cancelled; the pool is unchanged."; return 0; }
     printf 'Return to a higher-priority node when it is back online? [Y/n]: '
     read -r _fret || true
-    case "${_fret:-y}" in n|N) _fret=off ;; *) _fret=on ;; esac
+    if is_no "${_fret:-}"; then _fret=off; else _fret=on; fi
     printf 'Turn fallback on now? [Y/n]: '
     read -r _fon || true
     locked_call fallback_install "$_draft" "$_ti" "$_td" "$_tu" "$_tt" "$_fret" || return 0
-    case "${_fon:-y}" in
-        n|N) locked_call fallback_switch off; c_grn "Pool saved. Turn fallback on with 8 when you want it." ;;
-        *) fallback_turn_on ;;
-    esac
+    if is_no "${_fon:-}"; then
+        locked_call fallback_switch off; c_grn "Pool saved. Turn fallback on with 8 when you want it."
+    else
+        fallback_turn_on
+    fi
 }
 
 fallback_menu_add() {
