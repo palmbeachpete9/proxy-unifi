@@ -404,7 +404,7 @@ python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["sub"] == "1"' 
 [ ! -e "$T/root/.transactions/active" ] || exit 1
 OLD_KEY="$(cat "$T/root/etc/wg/wg_private.key")"
 OLD_OVERLAY="$(hash_file "$T/root/etc/pool/99-overlay.json")"
-printf '8\ny\n\n0\n' | menu_input >/dev/null
+printf '8\nY\n\n0\n' | menu_input >/dev/null
 [ "$(cat "$T/root/etc/engine")" = xraypool ]
 [ "$(cat "$T/root/etc/wg/wg_private.key")" != "$OLD_KEY" ]
 [ "$(hash_file "$T/root/etc/pool/99-overlay.json")" != "$OLD_OVERLAY" ]
@@ -507,7 +507,7 @@ if grep -q "$PRIVATE" "$T/awg-details.out"; then exit 1; fi
 if grep -q "$PUBLIC" "$T/awg-details.out"; then exit 1; fi
 
 # Deleting the active profile is fail-closed and leaves no stale generated state.
-printf '4\n6\n1\ny\n\n0\n' | menu_input >/dev/null
+printf '4\n6\n1\nY\n\n0\n' | menu_input >/dev/null
 [ ! -e "$T/root/etc/awg/selected" ]
 [ ! -e "$T/root/etc/config.json" ]
 [ ! -e "$T/root/etc/engine" ]
@@ -644,7 +644,7 @@ printf '2\n5\n2\nRenamed\n\n0\n' | menu_input >/dev/null 2>&1
 [ "$(cat "$T/root/etc/subscription/2/name")" = Renamed ]
 printf '2\n4\n1\nn\n\n0\n' | menu_input >/dev/null 2>&1
 [ -d "$T/root/etc/subscription/1" ]
-printf '2\n4\n1\ny\n\n0\n' | menu_input >/dev/null 2>&1
+printf '2\n4\n1\nY\n\n0\n' | menu_input >/dev/null 2>&1
 [ ! -e "$T/root/etc/subscription/1" ] && [ -d "$T/root/etc/subscription/2" ]
 [ -s "$T/root/etc/subscription/selected.json" ]
 # a per-subscription User-Agent, then back to the default
@@ -830,7 +830,7 @@ grep -q 'Fallback:   on, active #1 of 2' "$T/menu-on.out"
 printf '2\n1\nn\n\n0\n' | menu_input >/dev/null 2>&1
 grep -q '^FALLBACK="on"' "$T/root/etc/settings.env"
 grep -q '@1.0.0.1:' "$T/root/etc/link.txt"
-printf '2\n1\ny\n1\n\n0\n' | menu_input >/dev/null 2>&1
+printf '2\n1\nY\n1\n\n0\n' | menu_input >/dev/null 2>&1
 grep -q '^FALLBACK="off"' "$T/root/etc/settings.env"
 grep -q '@1.1.1.1:' "$T/root/etc/link.txt"
 [ ! -f "$STATE/enabled_proxy-unifi-fallback_timer" ]

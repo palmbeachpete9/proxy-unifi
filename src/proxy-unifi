@@ -3486,6 +3486,8 @@ EOF
 # Interactive menu (shown when `proxy` is run with no arguments)
 # --------------------------------------------------------------------------
 pause() { printf '\n'; printf 'Press Enter to return to the menu...'; read -r _ || true; }
+# A [y/N] answer: y or yes in any case.
+is_yes() { case "${1:-}" in [yY]|[yY][eE][sS]) return 0 ;; *) return 1 ;; esac; }
 # Home and erase the screen, keeping the terminal's scrollback (clear drops it).
 clear_screen() { printf '\033[H\033[2J'; }
 
@@ -3632,7 +3634,7 @@ cmd_menu() {
             7)  ( cleanup_traps; cmd_wg_config ) ;;
             8)  ( cleanup_traps; printf 'Regenerate keys? This breaks the current UniFi VPN Client until you re-paste the new config. [y/N]: '
                   read -r _c || true
-                  if [ "${_c:-}" = "y" ]; then locked_call cmd_regen_keys; else c_ylw "Cancelled."; fi ) ;;
+                  if is_yes "${_c:-}"; then locked_call cmd_regen_keys; else c_ylw "Cancelled."; fi ) ;;
             9)  ( cleanup_traps; clear_screen; menu_wg_settings ) ;;
             10) ( cleanup_traps; cmd_ping ) ;;
             11) ( cleanup_traps; clear_screen; menu_set_ping ) ;;
@@ -3648,7 +3650,7 @@ cmd_menu() {
             19) ( cleanup_traps; menu_bench ) ;;
             20) ( cleanup_traps; clear_screen; menu_updates ) || { [ $? != 10 ] || { c_grn "proxy-unifi was updated: run 'proxy' again."; exit 0; }; } ;;
             21) printf 'Really uninstall the service + boot hook? [y/N]: '; read -r _c || true
-                if [ "${_c:-}" = "y" ]; then ( cleanup_traps; locked_call cmd_uninstall ); pause; exit 0; else c_ylw "Cancelled."; fi ;;
+                if is_yes "${_c:-}"; then ( cleanup_traps; locked_call cmd_uninstall ); pause; exit 0; else c_ylw "Cancelled."; fi ;;
             *)  c_red "Invalid selection." ;;
         esac
         pause
@@ -3997,7 +3999,7 @@ menu_awg() {
            fi ;;
         6) if awg_choose 'Profile number to delete: ' allow; then
                printf "Delete '%s'? [y/N]: " "$AWG_PICK_NAME"; read -r _awg_confirm || true
-               if [ "${_awg_confirm:-}" = "y" ]; then locked_call awg_delete "$AWG_CHOICE_ID"; else c_ylw "Cancelled."; fi
+               if is_yes "${_awg_confirm:-}"; then locked_call awg_delete "$AWG_CHOICE_ID"; else c_ylw "Cancelled."; fi
            fi ;;
         7) awg_details ;;
         0|"") : ;;
@@ -4014,7 +4016,7 @@ fallback_confirm_manual() {
     [ "$FALLBACK" = on ] || return 0
     printf 'Fallback is on; choosing a node yourself turns it off. Continue? [y/N]: '
     read -r _fc || true
-    [ "${_fc:-}" = y ] && return 0
+    is_yes "${_fc:-}" && return 0
     c_ylw "Cancelled."
     return 1
 }
@@ -4335,7 +4337,7 @@ menu_sub() {
            locked_call sub_add "$_u" "${_nm:-}" ;;
         4) sub_pick || return 0
            printf 'Remove subscription %s? [y/N]: ' "$_id"; read -r _c || true
-           if [ "${_c:-}" = "y" ]; then locked_call sub_remove "$_id"; else c_ylw "Cancelled."; fi ;;
+           if is_yes "${_c:-}"; then locked_call sub_remove "$_id"; else c_ylw "Cancelled."; fi ;;
         5) sub_pick || return 0
            printf 'New name: '; read -r _nm || true
            if [ -n "${_nm:-}" ]; then locked_call sub_rename "$_id" "$_nm"; else c_ylw "Unchanged."; fi ;;
