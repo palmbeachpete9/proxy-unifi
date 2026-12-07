@@ -62,7 +62,7 @@ FB_LAST="$ROOT/fallback.last"               # the last switch (written only when
 ONBOOT_DST="/data/on_boot.d/15-proxy-unifi.sh"
 LOCK_DIR="$ROOT/.lock"
 PROJECT_REPO="palmbeachpete9/proxy-unifi"
-UPDATE_BRANCH="main"                        # this copy's branch while $VERSION_FILE is missing (experimental's says experimental)
+UPDATE_BRANCH="main"                        # this copy's branch while $VERSION_FILE is missing
 VERSION_FILE="$ROOT/version"                # "<branch> <commit or local>", written by install.sh
 AU_LAST="$ROOT/auto-update.last"            # when and how the last automatic update ended
 AU_MIN_AGE=86400                            # automatic updates take versions whose tests passed 24 h ago
@@ -125,8 +125,8 @@ settings_defaults() {
     WG_PORT="51821"
     WG_MTU="1340"
     WG_KEEPALIVE="25"
-    INGRESS="userspace"           # kernel | userspace (see "Kernel WireGuard ingress"; experimental's default is kernel)
-    LAN_ROUTE="off"               # route Policy Table traffic without encrypting it (experimental's default is on)
+    INGRESS="userspace"           # kernel | userspace (see "Kernel WireGuard ingress")
+    LAN_ROUTE="off"               # route Policy Table traffic without encrypting it (needs INGRESS=kernel)
     XRAY_ADDR="10.7.0.1/32"
     UNIFI_ADDR="10.7.0.2/32"
     INNER_DNS="8.8.8.8"
@@ -2822,7 +2822,7 @@ cmd_geo_update() {
 # --------------------------------------------------------------------------
 # proxy-unifi updates
 # --------------------------------------------------------------------------
-# "experimental 1a2b3c4" (the branch and commit install.sh recorded).
+# "main 1a2b3c4" (the branch and commit install.sh recorded).
 installed_version_text() {
     if [ -s "$VERSION_FILE" ] && read -r _iv_branch _iv_commit < "$VERSION_FILE"; then
         echo "$_iv_branch $(printf %.7s "$_iv_commit")"
