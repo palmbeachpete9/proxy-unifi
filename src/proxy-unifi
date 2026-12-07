@@ -4564,12 +4564,26 @@ sub_select() {   # <subscription id> <node number> [the node's id, as shown]
     [ "${_QUIET:-0}" = 1 ] || c_grn "Selected node #$2 of subscription $1."
 }
 
+# Refreshes download without the lock, so they can overlap. Each takes the next
+# number under the lock; only the latest one started (for the same URL, in case
+# the subscription was replaced) may record its result.
+sub_refresh_begin() {   # <subscription id>: prints this refresh's number
+    sub_valid_id "$1" || return 1
+    _rs="$(cat "$SUB_DIR/$1/refresh-seq" 2>/dev/null || true)"
+    _uint "$_rs" || _rs=0
+    _rs=$((_rs + 1))
+    printf '%s' "$_rs" | atomic_write "$SUB_DIR/$1/refresh-seq" 600 || return 1
+    printf '%s' "$_rs"
+}
+sub_refresh_current() {   # <subscription id> <URL it was fetched from> <its number>
+    _uint "$3" && sub_valid_id "$1" && [ "$(cat "$SUB_DIR/$1/url.txt")" = "$2" ] \
+        && [ "$(cat "$SUB_DIR/$1/refresh-seq" 2>/dev/null)" = "$3" ]
+}
+
 # Install a freshly fetched catalog (under the lock), then follow the active
 # node and the fallback pool entries of this subscription to it.
-sub_install() {   # <subscription id> <candidate catalog> [URL it was fetched from]
-    sub_valid_id "$1" || fatal "no subscription $1"
-    # Fetched without the lock: the subscription may have been replaced since.
-    if [ -n "${3:-}" ] && [ "$(cat "$SUB_DIR/$1/url.txt")" != "$3" ]; then
+sub_install() {   # <subscription id> <candidate catalog> <URL it was fetched from> <its number>
+    if ! sub_refresh_current "$1" "$3" "$4"; then
         info "subscription $1 changed during the refresh; its result is discarded."
         return 0
     fi
@@ -4612,9 +4626,8 @@ sub_install() {   # <subscription id> <candidate catalog> [URL it was fetched fr
     fi
 }
 
-sub_mark_failed() {   # <subscription id> <reason> [URL it was fetched from]
-    sub_valid_id "$1" || return 0
-    [ -z "${3:-}" ] || [ "$(cat "$SUB_DIR/$1/url.txt")" = "$3" ] || return 0
+sub_mark_failed() {   # <subscription id> <reason> <URL it was fetched from> <its number>
+    sub_refresh_current "$1" "$3" "$4" || return 0
     sub_status_write "$1" "fail $(date +%s) $(printf '%s' "$2" | tr -d '\n' | cut -c1-120)"
 }
 
@@ -4627,16 +4640,18 @@ sub_refresh_all() {
     [ -n "$_rf_ids" ] || { [ "${_AUTO_REFRESH:-0}" = 1 ] || c_ylw "No subscriptions to refresh."; return 0; }
     _rf_rc=0
     for _rf in $_rf_ids; do
+        _rf_seq="$( locked_call sub_refresh_begin "$_rf" )" || continue   # removed meanwhile
+        _rf_seq="${_rf_seq##*[!0-9]}"   # after any transaction-recovery notice
+        _rf_url="$(cat "$SUB_DIR/$_rf/url.txt" 2>/dev/null)" || continue
         ensure_run_dir; _rf_cand="$RUN_DIR/refresh-$_rf.json"
-        _rf_url="$(cat "$SUB_DIR/$_rf/url.txt" 2>/dev/null)" || continue   # removed meanwhile
         if sub_fetch_to "$_rf_url" "$_rf_cand" "$(sub_ua "$_rf")"; then
-            if ( locked_call sub_install "$_rf" "$_rf_cand" "$_rf_url" ); then
+            if ( locked_call sub_install "$_rf" "$_rf_cand" "$_rf_url" "$_rf_seq" ); then
                 [ "${_AUTO_REFRESH:-0}" = 1 ] || c_grn "Subscription $_rf refreshed."
             else
                 _rf_rc=1
             fi
         else
-            ( locked_call sub_mark_failed "$_rf" "$SUB_FETCH_ERROR" "$_rf_url" ) || true
+            ( locked_call sub_mark_failed "$_rf" "$SUB_FETCH_ERROR" "$_rf_url" "$_rf_seq" ) || true
             _rf_rc=1
             [ "${_AUTO_REFRESH:-0}" = 1 ] || c_ylw "Subscription $_rf: refresh failed; its nodes are kept."
         fi
