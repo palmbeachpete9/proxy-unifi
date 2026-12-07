@@ -21,6 +21,25 @@ UniFi as a natively supported **WireGuard VPN Client**, which the controller alr
 how to route. It is headless, SSH-only (no web UI), and persists across reboots and
 firmware upgrades via [unifi-common](https://github.com/unifi-utilities/unifi-common).
 
+## Contents
+
+- [Getting started](#getting-started)
+  - [Recommended: turn on the fast path](#recommended-turn-on-the-fast-path)
+- [How it works](#how-it-works)
+- [Compatibility](#compatibility)
+- [Shadowsocks 2022](#shadowsocks-2022)
+- [AmneziaWG profiles](#amneziawg-profiles)
+- [Kernel WireGuard ingress (Xray and sing-box)](#kernel-wireguard-ingress-xray-and-sing-box)
+- [Subscriptions and JSON pools](#subscriptions-and-json-pools)
+- [Fallback pool](#fallback-pool)
+- [Usage](#usage)
+- [Notes](#notes)
+- [Persistence](#persistence)
+- [Update](#update)
+- [Uninstall](#uninstall)
+- [Credits](#credits)
+- [License](#license)
+
 ## Getting started
 
 SSH into your gateway as `root` and run:
