@@ -68,12 +68,12 @@ The created `.conf` file & Ubiquiti WireGuard config is persistent for the entir
 For Xray and sing-box connections (AmneziaWG profiles keep their own WireGuard),
 two settings make the tunnel much faster. Both are off after installation:
 
-1. Run `proxy` → **9. Change WireGuard settings** → **4. Ingress**, and type
-   `kernel`. The gateway's kernel now handles the UniFi VPN Client's WireGuard
+1. Run `proxy` → **9. Change WireGuard settings** → **4. Ingress** →
+   **1. kernel**. The gateway's kernel now handles the UniFi VPN Client's WireGuard
    instead of the proxy core; the service reloads and says
    `Kernel WireGuard ingress is active.`
-2. Run `proxy` → **9. Change WireGuard settings** → **5. LAN route**, and type
-   `on`. LAN traffic that your Policy Engine route sends to this VPN Client then
+2. Run `proxy` → **9. Change WireGuard settings** → **5. LAN route** →
+   **1. on**. LAN traffic that your Policy Engine route sends to this VPN Client then
    reaches the core without being encrypted into WireGuard at all.
 3. Check: `proxy` → **15. Check status** shows `ingress:   kernel WireGuard`
    and `lan route: on via table …`. `waiting for a Policy Table route` means the
@@ -83,8 +83,8 @@ two settings make the tunnel much faster. Both are off after installation:
 If the kernel path cannot start, the service falls back to the core's own
 WireGuard by itself, and **Check status** says why. UniFi firewall rules written
 for the VPN Client's interface do not match LAN route traffic; rules by address
-or by LAN interface still do. To undo, set **Ingress** back to `userspace` and
-**LAN route** to `off`. Details: [Kernel WireGuard ingress](#kernel-wireguard-ingress-xray-and-sing-box).
+or by LAN interface still do. To undo, choose **2. userspace** in **Ingress** and
+**2. off** in **LAN route**. Details: [Kernel WireGuard ingress](#kernel-wireguard-ingress-xray-and-sing-box).
 
 ## How it works
 
@@ -411,12 +411,21 @@ sing-box, AmneziaWG), and the geo files. **Update proxy-unifi now** installs the
 newest version of `main` whose
 GitHub tests passed; each update does nothing when you already have it.
 
-**Automatic updates** are off until you turn them on there. Once on, the gateway
+**Automatic updates** are opt-in. Once on, the gateway
 checks daily around 04:00: it installs a new proxy-unifi version 24 hours after
 its tests passed (time to catch a bad version before it reaches routers), then
 updates the cores. An update restarts the tunnel once, for a few seconds; a day
 with nothing new restarts nothing. **Check status** shows the version you run
 and how the last automatic update ended; **View logs** has the details.
+
+To turn them on:
+
+1. Run `proxy` → **20. Updates** → **4. Turn automatic updates on**. The menu
+   confirms `Automatic updates: on.`
+2. Check: `proxy` → **15. Check status** shows `updates:   automatic on`.
+
+To turn them off again, choose the same item: it then reads **Turn automatic
+updates off**.
 
 Every update runs the installer of the version it installs: it checks the
 gateway, backs up the scripts, cores and services, and restores them all if any

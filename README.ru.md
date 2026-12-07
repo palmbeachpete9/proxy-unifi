@@ -69,12 +69,12 @@ curl -fsSL https://raw.githubusercontent.com/palmbeachpete9/proxy-unifi/main/ins
 Для подключений Xray и sing-box (профили AmneziaWG используют свой WireGuard)
 две настройки заметно ускоряют туннель. После установки обе выключены:
 
-1. Запустите `proxy` → **9. Change WireGuard settings** → **4. Ingress** и
-   введите `kernel`. Теперь WireGuard от UniFi VPN Client обрабатывает ядро
+1. Запустите `proxy` → **9. Change WireGuard settings** → **4. Ingress** →
+   **1. kernel**. Теперь WireGuard от UniFi VPN Client обрабатывает ядро
    Linux шлюза, а не прокси-ядро; служба перезагрузится и напишет
    `Kernel WireGuard ingress is active.`
-2. Запустите `proxy` → **9. Change WireGuard settings** → **5. LAN route** и
-   введите `on`. Трафик LAN, который маршрут Policy Engine отправляет в этот VPN
+2. Запустите `proxy` → **9. Change WireGuard settings** → **5. LAN route** →
+   **1. on**. Трафик LAN, который маршрут Policy Engine отправляет в этот VPN
    Client, пойдёт к прокси-ядру вообще без шифрования в WireGuard.
 3. Проверьте: `proxy` → **15. Check status** показывает `ingress:   kernel WireGuard`
    и `lan route: on via table …`. Строка `waiting for a Policy Table route`
@@ -85,7 +85,7 @@ curl -fsSL https://raw.githubusercontent.com/palmbeachpete9/proxy-unifi/main/ins
 WireGuard прокси-ядра, а **Check status** объясняет причину. Правила файрвола
 UniFi, написанные для интерфейса VPN Client, к трафику LAN route не применяются;
 правила по адресам или по интерфейсу LAN продолжают работать. Чтобы вернуть как
-было, выберите в **Ingress** `userspace`, а в **LAN route** — `off`. Подробнее:
+было, выберите в **Ingress** **2. userspace**, а в **LAN route** — **2. off**. Подробнее:
 [Kernel WireGuard ingress](#kernel-wireguard-ingress-xray-и-sing-box).
 
 ## Как это работает
@@ -413,13 +413,21 @@ AmneziaWG) и гео-файлы. **Update proxy-unifi now** устанавлив
 `main`, прошедшую тесты GitHub; если она
 уже установлена, обновление ничего не делает.
 
-**Автоматические обновления** выключены, пока вы не включите их там же. После
-включения шлюз проверяет обновления ежедневно около 04:00: новая версия
+**Автоматические обновления** включаются по желанию. После включения шлюз проверяет обновления ежедневно около 04:00: новая версия
 proxy-unifi ставится через 24 часа после того, как прошла тесты (время заметить
 плохую версию до того, как она попадёт на роутеры), затем обновляются ядра.
 Обновление один раз перезапускает туннель на несколько секунд; в день без
 новых версий ничего не перезапускается. **Check status** показывает текущую
 версию и итог последнего автоматического обновления; подробности — в **View logs**.
+
+Как включить:
+
+1. Запустите `proxy` → **20. Updates** → **4. Turn automatic updates on**. Меню
+   подтвердит: `Automatic updates: on.`
+2. Проверьте: `proxy` → **15. Check status** показывает `updates:   automatic on`.
+
+Чтобы выключить, выберите тот же пункт: он будет называться **Turn automatic
+updates off**.
 
 Каждое обновление запускает установщик той версии, которую ставит: он проверяет
 шлюз, сохраняет скрипты, ядра и службы и восстанавливает их, если не удался
