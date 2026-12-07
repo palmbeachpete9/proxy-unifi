@@ -192,6 +192,50 @@ class ProviderInputHardening(unittest.TestCase):
         self.assertEqual(mksub.clean("a\x1b]0;title\x07b"), "ab")
 
 
+def ss(method, query=""):
+    return "ss://%s@example.com:8388%s#n" % (
+        base64.urlsafe_b64encode(method.encode() + b":pw").decode().rstrip("="), query)
+
+
+OBFS = "/?plugin=" + quote("obfs-local;obfs=http;obfs-host=example.com", safe="")
+
+
+class ShadowsocksCiphers(unittest.TestCase):
+    """A Shadowsocks node goes to a core that runs its cipher, and one no core
+    should run is refused when listed, not when selected."""
+
+    def engine(self, link):
+        with contextlib.redirect_stderr(io.StringIO()):
+            return mkxray.ss_info(link)[0]
+
+    def test_each_cipher_goes_to_a_core_that_runs_it(self):
+        self.assertEqual(self.engine(ss("aes-256-gcm")), "xray")
+        self.assertEqual(self.engine(ss("AES-256-GCM")), "xray")
+        self.assertEqual(self.engine(ss("aes-192-gcm")), "singbox")
+        self.assertEqual(self.engine(ss("chacha20-poly1305", OBFS)), "singbox")
+        self.assertEqual(outbound(mksingbox, ss("AES-256-GCM", OBFS))["method"], "aes-256-gcm")
+        self.assertEqual(outbound(mksingbox, ss("chacha20-poly1305", OBFS))["method"],
+                         "chacha20-ietf-poly1305")
+
+    def test_ciphers_without_integrity_are_refused_when_listed(self):
+        feed = "\n".join(ss(method, query) for method, query in (
+            ("aes-256-cfb", ""), ("none", ""), ("rc4-md5", OBFS), ("chacha20-ietf", ""),
+            ("aes-256-gcm", ""))).encode()
+        nodes = mksub.process_body(feed)["nodes"]
+        self.assertEqual([n["recognized"] for n in nodes], [False] * 4 + [True])
+        for node in nodes[:4]:
+            self.assertIn("cipher", node["reason"])
+        self.assertIn("not supported", refused(mkxray, ss("aes-256-cfb")))
+
+    def test_outline_keys(self):
+        self.assertEqual(self.engine(ss("chacha20-ietf-poly1305", "/?outline=1")), "xray")
+        prefix = ss("chacha20-ietf-poly1305", "/?outline=1&prefix=%16%03%01")
+        self.assertIn("salt prefix", refused(mkxray, prefix))
+        node = mksub.process_body((prefix + "\n" + ss("aes-256-gcm")).encode())["nodes"][0]
+        self.assertFalse(node["recognized"])
+        self.assertIn("salt prefix", node["reason"])
+
+
 class CoresAcceptTheConfigs(unittest.TestCase):
     """With the pinned cores in tests/.cache (run.sh --download), the generated
     configs must also pass the cores' own checks."""
@@ -211,7 +255,8 @@ class CoresAcceptTheConfigs(unittest.TestCase):
         for link in ("hysteria2://pw@example.com:443?tfo=1&fp=chrome&mport=443,20000-30000"
                      "&hop-interval=30&upmbps=50&downmbps=200",
                      "tuic://%s:pw@example.com:443?fastopen=1&disable_sni=1" % UUID,
-                     "ss://%s@example.com:8388?tfo=1&uot=1" % SS22):
+                     "ss://%s@example.com:8388?tfo=1&uot=1" % SS22,
+                     ss("AES-256-GCM", OBFS), ss("chacha20-poly1305", OBFS), ss("aes-192-gcm")):
             config = {"outbounds": [outbound(mksingbox, link)]}
             self.run_check([str(core), "check", "-c"], config)
 
@@ -220,7 +265,8 @@ class CoresAcceptTheConfigs(unittest.TestCase):
         if not core.exists() or not shutil.which(str(core)):
             self.skipTest("no cached xray")
         for link in ("vless://%s@example.com:443?security=tls&tfo=1" % UUID,
-                     "ss://%s@example.com:8388?tfo=1&uot=1" % SS_LEGACY):
+                     "ss://%s@example.com:8388?tfo=1&uot=1" % SS_LEGACY,
+                     ss("AES-256-GCM"), ss("chacha20-poly1305", "/?outline=1")):
             config = {"outbounds": [outbound(mkxray, link)]}
             self.run_check([str(core), "run", "-test", "-config"], config)
 
