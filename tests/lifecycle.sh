@@ -19,14 +19,16 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM HUP
 
-for f in mkxray.py mksingbox.py mksub.py mkawg.py mkjson.py proxylib.py safeexec.py; do
+for f in mkxray.py mksingbox.py mksub.py mkawg.py mkjson.py mkfallback.py proxylib.py safeexec.py; do
     cp "$REPO/src/$f" "$T/root/bin/$f"
 done
 cp "$XRAY_SRC" "$T/root/bin/xray"
 chmod 0755 "$T/root/bin"/*
 
 # Rewrite only fixed installation paths in the throwaway CLI and inject
-# non-root test identity helpers immediately before dispatch. Service polling
+# non-root test identity helpers immediately before dispatch (and the tools
+# kernel WireGuard ingress needs, so its unit rendering does not depend on this
+# host; the mocked systemd never runs the unit's hooks). Service polling
 # runs against the mocked systemctl, so its stability window (8 consecutive
 # healthy checks) keeps its logic but not its 2-second real-time cost.
 sed \
@@ -37,15 +39,22 @@ sed \
     -e "s|^REFRESH_TIMER_FILE=.*|REFRESH_TIMER_FILE=\"$T/proxy-unifi-refresh.timer\"|" \
     -e "s|^GUARD_SERVICE_FILE=.*|GUARD_SERVICE_FILE=\"$T/proxy-unifi-guard.service\"|" \
     -e "s|^GUARD_TIMER_FILE=.*|GUARD_TIMER_FILE=\"$T/proxy-unifi-guard.timer\"|" \
+    -e "s|^FB_SERVICE_FILE=.*|FB_SERVICE_FILE=\"$T/proxy-unifi-fallback.service\"|" \
+    -e "s|^FB_TIMER_FILE=.*|FB_TIMER_FILE=\"$T/proxy-unifi-fallback.timer\"|" \
     -e "s|^AU_SERVICE_FILE=.*|AU_SERVICE_FILE=\"$T/proxy-unifi-autoupdate.service\"|" \
     -e "s|^AU_TIMER_FILE=.*|AU_TIMER_FILE=\"$T/proxy-unifi-autoupdate.timer\"|" \
     -e "s|^ONBOOT_DST=.*|ONBOOT_DST=\"$T/on_boot.sh\"|" \
     -e "s|^PROXY_LINK=\"/usr/bin/proxy\"|PROXY_LINK=\"$T/proxy\"|" \
+    -e "s|^INGRESS_RUN=.*|INGRESS_RUN=\"$T/run\"|" \
     "$REPO/src/proxy-unifi" > "$T/root/bin/proxy-base"
 awk -v user="$(id -un)" -v group="$(id -gn)" '
     /^# Dispatch$/ && !done {
         print "ensure_service_user() { SERVICE_USER=\"" user "\"; SERVICE_GROUP=\"" group "\"; }"
         print "need_root() { :; }"
+        print "ingress_supported() { return 0; }"
+        # The watchdog checks nodes through scripted results:
+        # $MOCK_STATE/probe_<sub>_<first 8 hex of the node id> holds "ok MS" or "fail ERROR".
+        print "_fallback_probe() { _fp=\"$MOCK_STATE/probe_${1}_$(printf %.8s \"$2\")\"; if [ -s \"$_fp\" ]; then cat \"$_fp\"; else echo \"fail unscripted\"; fi; }"
         done=1
     }
     { print }
@@ -62,6 +71,7 @@ for arg in "$@"; do case "$arg" in --*) : ;; *) unit="$arg" ;; esac; done
 # Real systemctl cannot start/stop a unit by its file path.
 case "$unit" in /*) echo "mock systemctl: '$unit' is a path, not a unit name" >&2; exit 1 ;; esac
 key="$(printf '%s' "$unit" | tr '/.' '__')"
+echo "$cmd $unit" >> "$D/systemctl.log"
 start_service() {
     # The CLI holds its lock here: a dead owner would let any other caller take it.
     if [ -d "$D/../root/.lock" ] && ! kill -0 "$(cat "$D/../root/.lock/pid")" 2>/dev/null; then
@@ -100,6 +110,11 @@ if [ -s "$D/pid" ]; then
     echo "UNCONN 0 0 127.0.0.1:51821 0.0.0.0:* users:((\"xray\",pid=$(cat "$D/pid"),fd=3))"
     echo "UNCONN 0 0 127.0.0.1:51822 0.0.0.0:* users:((\"xray\",pid=$(cat "$D/pid"),fd=3))"
 fi
+SH
+
+cat > "$T/mock-bin/journalctl" <<'SH'
+#!/bin/sh
+echo "journalctl $*"
 SH
 
 cat > "$T/mock-bin/chown" <<'SH'
@@ -179,7 +194,8 @@ menu_input() {
         "$T/root/bin/proxy-unifi"
 }
 # The menu entries the checks use (the menu is the only user interface).
-menu_status() { printf '14\n\n0\n' | menu_input; }
+menu_status() { printf '15\n\n0\n' | menu_input; }
+svc() { case "$1" in start) printf '12\n\n0\n' ;; stop) printf '13\n\n0\n' ;; esac | menu_input >/dev/null; }
 hash_file() {
     if command -v sha256sum >/dev/null 2>&1; then
         sha256sum "$1" | awk '{print $1}'
@@ -190,8 +206,8 @@ hash_file() {
 
 run_cli install-service >/dev/null
 
-# Main CLI layout remains a fixed-width, complete menu, with AWG directly after
-# subscriptions and before the Xray JSON block.
+# Main CLI layout remains a fixed-width, complete menu: subscriptions, then the
+# fallback pool, then AWG, before the Xray JSON block.
 printf '0\n' | menu_input > "$T/menu.out"
 python3 - "$T/menu.out" <<'PY'
 import re,sys,unicodedata
@@ -204,36 +220,37 @@ def width(line):
                for ch in line)
 assert rows and all(width(line)==53 for line in rows), [(width(x),x) for x in rows]
 positions=[plain.index(label) for label in
-           ("Manage a multi-server subscription", "Manage AmneziaWG profiles",
-            "Import an Xray JSON profile")]
+           (" 2. Subscriptions", " 3. Fallback pool", " 4. Manage AmneziaWG profiles",
+            " 5. Import an Xray JSON profile")]
 assert positions == sorted(positions), positions
 numbers=[int(x) for x in re.findall(r"│\s+([0-9]+)\. ", plain)]
-assert numbers == list(range(20)), numbers
-assert "[0-19]" in plain
+assert numbers == list(range(22)), numbers
+assert "[0-21]" in plain and "Fallback:   off" in plain
 PY
-
-# Only the menu takes people's commands; automatic updates are off until turned
-# on under Updates, and the daily timer does nothing until then.
-if run_cli status > "$T/gone.out" 2>&1; then exit 1; fi
-grep -q "proxy has no command 'status': run 'proxy' for the menu" "$T/gone.out"
-grep -q '^OnCalendar=\*-\*-\* 04:00:00$' "$T/proxy-unifi-autoupdate.timer"
-grep -q 'proxy-unifi _auto-update$' "$T/proxy-unifi-autoupdate.service"
-run_cli _auto-update
-[ ! -e "$T/root/auto-update.last" ]
-menu_status | grep -q '^updates:   automatic off'
-printf '18\n4\n\n0\n' | menu_input >/dev/null
-grep -q '^AUTO_UPDATE="on"' "$T/root/etc/settings.env"
-printf '18\n4\n\n0\n' | menu_input >/dev/null
-grep -q '^AUTO_UPDATE="off"' "$T/root/etc/settings.env"
 
 LINK='vless://b831381d-6324-4d53-ad4f-8cda48b30811@1.1.1.1:443?security=none&type=tcp#test'
 printf '1\n%s\n\n0\n' "$LINK" | menu_input >/dev/null
 [ -s "$T/root/etc/config.json" ] || exit 1
+# A fresh install from main leaves the kernel path and LAN route off; the rest
+# of this test turns them on from the menu, as a user would.
+grep -q '^INGRESS="userspace"$' "$T/root/etc/settings.env"
+grep -q '^LAN_ROUTE="off"$' "$T/root/etc/settings.env"
+grep -q '^ExecStart=.*/xray run -config [^ ]*/config.json$' "$T/proxy-unifi.service"
+printf '9\n4\nkernel\n\n0\n' | menu_input >/dev/null
+printf '9\n5\non\n\n0\n' | menu_input >/dev/null
+grep -q '^INGRESS="kernel"$' "$T/root/etc/settings.env"
+grep -q '^LAN_ROUTE="on"$' "$T/root/etc/settings.env"
 [ -s "$T/root/etc/link.txt" ] || exit 1
 [ ! -e "$T/root/.transactions/active" ] || exit 1
 [ ! -e "$T/root/.lock" ] || exit 1
 CONFIG_HASH="$(hash_file "$T/root/etc/config.json")"
 LINK_HASH="$(hash_file "$T/root/etc/link.txt")"
+# Xray runs behind kernel WireGuard once it is on: the unit builds the path before
+# the core starts and the core loads its overlay last.
+grep -q '^ExecStartPre=+.*/proxy-unifi _ingress-up$' "$T/proxy-unifi.service"
+grep -q '^ExecStopPost=-+.*/proxy-unifi _ingress-down$' "$T/proxy-unifi.service"
+grep -q "^ExecStart=.*/xray run -config .*/config.json -config $T/run/ingress.json\$" "$T/proxy-unifi.service"
+grep -q '^AmbientCapabilities=CAP_NET_RAW CAP_NET_BIND_SERVICE$' "$T/proxy-unifi.service"
 
 # A parser failure after txn_begin must immediately restore the prior generation.
 printf '1\n%s\n\n0\n' "${LINK%#test}&unknownSemantic=x#bad" | menu_input >/dev/null 2>&1
@@ -243,10 +260,39 @@ printf '1\n%s\n\n0\n' "${LINK%#test}&unknownSemantic=x#bad" | menu_input >/dev/n
 [ ! -e "$T/root/.lock" ] || exit 1
 
 # Settings maintenance must not start a service that was deliberately stopped.
-printf '12\n\n0\n' | menu_input >/dev/null
-printf '8\n1\n51822\n\n0\n' | menu_input >/dev/null
+svc stop
+printf '9\n1\n51822\n\n0\n' | menu_input >/dev/null
 if menu_status 2>/dev/null | grep -q '^service:   active'; then exit 1; fi
 grep -q '"port": 51822' "$T/root/etc/config.json"
+
+# The ingress setting switches the unit between both paths and rejects others.
+printf '9\n4\nuserspace\n\n0\n' | menu_input >/dev/null
+grep -q '^INGRESS="userspace"$' "$T/root/etc/settings.env"
+grep -q '^ExecStart=.*/xray run -config [^ ]*/config.json$' "$T/proxy-unifi.service"
+grep -q '^ExecStartPre=-+.*/proxy-unifi _ingress-down$' "$T/proxy-unifi.service"
+grep -q '^AmbientCapabilities=$' "$T/proxy-unifi.service"
+menu_status | grep -q "^ingress:   userspace (Xray's own WireGuard, as configured)$"
+printf '9\n4\nfast\n\n0\n' | menu_input > "$T/ingress.out" 2>&1
+grep -q 'ingress must be kernel|userspace' "$T/ingress.out"
+grep -q '^INGRESS="userspace"$' "$T/root/etc/settings.env"
+printf '9\n4\nkernel\n\n0\n' | menu_input >/dev/null
+grep -q '^INGRESS="kernel"$' "$T/root/etc/settings.env"
+grep -q '^ExecStartPre=+.*/proxy-unifi _ingress-up$' "$T/proxy-unifi.service"
+if menu_status 2>/dev/null | grep -q '^service:   active'; then exit 1; fi
+
+# LAN route mode is a persisted on/off setting, from the menu and the CLI, also
+# while the service runs.
+svc start
+printf '9\n5\non\n\n0\n' | menu_input >/dev/null
+grep -q '^LAN_ROUTE="on"$' "$T/root/etc/settings.env"
+menu_status | grep -q '^lan route: on, inactive until kernel WireGuard ingress runs$'
+printf '9\n5\nmaybe\n\n0\n' | menu_input > "$T/lan-route.out" 2>&1
+grep -q 'lan-route must be on|off' "$T/lan-route.out"
+grep -q '^LAN_ROUTE="on"$' "$T/root/etc/settings.env"
+printf '9\n5\noff\n\n0\n' | menu_input >/dev/null
+grep -q '^LAN_ROUTE="off"$' "$T/root/etc/settings.env"
+if menu_status | grep -q '^lan route:'; then exit 1; fi
+svc stop
 
 # Standards-compliant SS2022 switches to the existing sing-box core, preserves
 # the UniFi-facing WG identity, and rolls back atomically on an invalid key.
@@ -261,7 +307,10 @@ PY
 )"
 printf '1\n%s\n\n0\n' "$SS2022_LINK" | menu_input >/dev/null
 [ "$(cat "$T/root/etc/engine")" = singbox ]
-grep -q '^ExecStart=.*/sing-box run -c .*/config.json$' "$T/proxy-unifi.service"
+# Kernel ingress: sing-box runs the config its hook writes, behind its port guard.
+grep -q "^ExecStart=.*/sing-box run -c $T/run/ingress.json\$" "$T/proxy-unifi.service"
+[ "$(grep '^ExecStartPre=' "$T/proxy-unifi.service" | sed 's|=.*/proxy-unifi |=|')" = "ExecStartPre=_ingress-up
+ExecStartPre=_fw-lock" ]
 python3 - "$T/root/etc/config.json" <<'PY'
 import json,sys
 cfg=json.load(open(sys.argv[1],encoding="utf-8"))
@@ -315,8 +364,10 @@ cp "$T/link.saved" "$T/root/etc/link.txt"
 cat > "$T/profile.json" <<'EOF'
 {"inbounds":[{"tag":"socks","protocol":"socks","listen":"127.0.0.1","port":10808,"settings":{"udp":true}},{"tag":"http","protocol":"http","listen":"127.0.0.1","port":10809}],"outbounds":[{"protocol":"freedom","tag":"proxy"},{"protocol":"freedom","tag":"proxy-2"},{"protocol":"blackhole","tag":"block"}],"routing":{"balancers":[{"tag":"B","selector":["proxy"],"strategy":{"type":"leastPing"},"fallbackTag":"block"}],"rules":[{"type":"field","inboundTag":["http"],"outboundTag":"block"},{"type":"field","inboundTag":["socks","http"],"network":"tcp,udp","balancerTag":"B"}]},"burstObservatory":{"subjectSelector":["proxy"],"pingConfig":{"destination":"https://www.gstatic.com/generate_204","interval":"1m","timeout":"3s"}}}
 EOF
-printf '4\n%s\n\n0\n' "$T/profile.json" | menu_input > "$T/pool-import.out" 2>&1
+printf '5\n%s\n\n0\n' "$T/profile.json" | menu_input > "$T/pool-import.out" 2>&1
 [ "$(cat "$T/root/etc/engine")" = xraypool ]
+grep -q "^ExecStart=.*/xray run -config .*/pool/01-provider.json -config .*/pool/99-overlay.json -config $T/run/ingress.json\$" \
+    "$T/proxy-unifi.service"
 if grep -q 'unsupported\|cannot use kernel WireGuard ingress' "$T/pool-import.out"; then exit 1; fi
 python3 - "$T/root/etc/pool/01-provider.json" <<'PY'
 import json, sys
@@ -338,15 +389,20 @@ cat["meta"]["supported"] = 0
 json.dump(cat, open(sys.argv[3], "w"))
 PY
 rm -f "$T/root/etc/engine"
-printf '2\n3\n1\n\n0\n' | menu_input > "$T/sub-select.out" 2>&1
-grep -q 'nodes: *1 (1 supported)' "$T/sub-select.out"
+printf '2\n1\n1\n\n0\n' | menu_input > "$T/sub-select.out" 2>&1
+grep -q ' 1 node ' "$T/sub-select.out"
 if grep -q 'unsupported' "$T/sub-select.out"; then exit 1; fi
 [ "$(cat "$T/root/etc/engine")" = xraypool ]
 [ -s "$T/root/etc/subscription/selected" ]
+# The single-subscription layout of earlier versions became subscription 1.
+[ -s "$T/root/etc/subscription/1/url.txt" ] && [ ! -e "$T/root/etc/subscription/url.txt" ]
+[ -s "$T/root/etc/subscription/1/catalog.json" ] && [ -s "$T/root/etc/subscription/1/name" ]
+python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["sub"] == "1"' \
+    "$T/root/etc/subscription/selected.json"
 [ ! -e "$T/root/.transactions/active" ] || exit 1
 OLD_KEY="$(cat "$T/root/etc/wg/wg_private.key")"
 OLD_OVERLAY="$(hash_file "$T/root/etc/pool/99-overlay.json")"
-printf '7\ny\n\n0\n' | menu_input >/dev/null
+printf '8\ny\n\n0\n' | menu_input >/dev/null
 [ "$(cat "$T/root/etc/engine")" = xraypool ]
 [ "$(cat "$T/root/etc/wg/wg_private.key")" != "$OLD_KEY" ]
 [ "$(hash_file "$T/root/etc/pool/99-overlay.json")" != "$OLD_OVERLAY" ]
@@ -376,13 +432,13 @@ run_cli boot-recover >/dev/null
 # Switching cores must preserve the existing UniFi-facing WireGuard identity.
 WG_PRIVATE_HASH="$(hash_file "$T/root/etc/wg/wg_private.key")"
 UNIFI_PUBLIC_HASH="$(hash_file "$T/root/etc/wg/unifi_public.key")"
-printf '3\n1\n🇩🇪 Москва 🛜\n\n0\n' | menu_input > "$T/awg-create.out"
+printf '4\n1\n🇩🇪 Москва 🛜\n\n0\n' | menu_input > "$T/awg-create.out"
 grep -q 'Saved AmneziaWG profile: \[DE\] Москва Wi-Fi' "$T/awg-create.out"
 [ "$(find "$T/root/etc/awg/profiles" -name '*.conf' -type f | wc -l | tr -d ' ')" = 1 ]
 [ ! -e "$T/root/etc/awg/selected" ]
 [ "$(cat "$T/root/etc/engine")" = xraypool ]
 
-printf '3\n2\n\n0\n' | menu_input > "$T/awg-list.out"
+printf '4\n2\n\n0\n' | menu_input > "$T/awg-list.out"
 grep -q '\[ \] AWG 1.5' "$T/awg-list.out"
 grep -q '\[DE\] Москва Wi-Fi' "$T/awg-list.out"
 if grep -q 'ð' "$T/awg-list.out"; then exit 1; fi
@@ -406,7 +462,7 @@ PY
 
 # The profile catalog reflows instead of wrapping columns on a narrow terminal.
 COLUMNS=60 menu_input > "$T/awg-list-narrow.out" <<'EOF'
-3
+4
 2
 
 0
@@ -427,7 +483,7 @@ assert any(line.startswith("     endpoint: ") for line in rows), rows
 assert rows and all(width(line) <= 60 for line in rows), rows
 PY
 
-printf '3\n3\n1\n\n0\n' | menu_input > "$T/awg-select.out"
+printf '4\n3\n1\n\n0\n' | menu_input > "$T/awg-select.out"
 [ "$(cat "$T/root/etc/engine")" = awg ]
 [ -s "$T/root/etc/awg/selected" ]
 grep -q '^ExecStart=.*/amnezia-box run -c .*/config.json$' "$T/proxy-unifi.service"
@@ -443,13 +499,13 @@ PY
 [ "$(hash_file "$T/root/etc/wg/unifi_public.key")" = "$UNIFI_PUBLIC_HASH" ]
 menu_status > "$T/awg-status.out"
 grep -q '^engine:    awg$' "$T/awg-status.out"
-printf '5\n\n0\n' | menu_input > "$T/awg-details.out"
+printf '6\n\n0\n' | menu_input > "$T/awg-details.out"
 grep -q '^Protocol:       AmneziaWG 1.5$' "$T/awg-details.out"
 if grep -q "$PRIVATE" "$T/awg-details.out"; then exit 1; fi
 if grep -q "$PUBLIC" "$T/awg-details.out"; then exit 1; fi
 
 # Deleting the active profile is fail-closed and leaves no stale generated state.
-printf '3\n6\n1\ny\n\n0\n' | menu_input >/dev/null
+printf '4\n6\n1\ny\n\n0\n' | menu_input >/dev/null
 [ ! -e "$T/root/etc/awg/selected" ]
 [ ! -e "$T/root/etc/config.json" ]
 [ ! -e "$T/root/etc/engine" ]
@@ -460,18 +516,18 @@ if menu_status 2>/dev/null | grep -q '^service:   active'; then exit 1; fi
 # different authoritative engine. Simulate damaged legacy state around edit and
 # delete operations and verify the active Xray tunnel remains byte-for-byte intact.
 printf '1\n%s\n\n0\n' "$LINK" | menu_input >/dev/null
-printf '3\n1\nStale marker test\n\n0\n' | menu_input >/dev/null
+printf '4\n1\nStale marker test\n\n0\n' | menu_input >/dev/null
 STALE_CONF="$(find "$T/root/etc/awg/profiles" -name '*.conf' -type f -print -quit)"
 STALE_ID="$(basename "$STALE_CONF" .conf)"
 STALE_CONFIG_HASH="$(hash_file "$T/root/etc/config.json")"
 printf '%s' "$STALE_ID" > "$T/root/etc/awg/selected"
-printf '3\n4\n1\n\n0\n' | menu_input >/dev/null
+printf '4\n4\n1\n\n0\n' | menu_input >/dev/null
 [ "$(cat "$T/root/etc/engine")" = xray ]
 [ "$(hash_file "$T/root/etc/config.json")" = "$STALE_CONFIG_HASH" ]
 [ ! -e "$T/root/etc/awg/selected" ]
 menu_status 2>/dev/null | grep -q '^service:   active'
 printf '%s' "$STALE_ID" > "$T/root/etc/awg/selected"
-printf '3\n6\n1\ny\n\n0\n' | menu_input >/dev/null
+printf '4\n6\n1\ny\n\n0\n' | menu_input >/dev/null
 [ "$(cat "$T/root/etc/engine")" = xray ]
 [ "$(hash_file "$T/root/etc/config.json")" = "$STALE_CONFIG_HASH" ]
 [ ! -e "$T/root/etc/awg/selected" ]
@@ -483,13 +539,376 @@ BAD_ID=33333333-3333-4333-8333-333333333333
 printf '%s\n' '[Interface]' 'PrivateKey = invalid' > "$T/root/etc/awg/profiles/$BAD_ID.conf"
 printf '%s' 'Broken profile' > "$T/root/etc/awg/profiles/$BAD_ID.name"
 chmod 600 "$T/root/etc/awg/profiles/$BAD_ID.conf" "$T/root/etc/awg/profiles/$BAD_ID.name"
-printf '3\n4\n1\n\n0\n' | menu_input >/dev/null
+printf '4\n4\n1\n\n0\n' | menu_input >/dev/null
 python3 "$T/root/bin/mkawg.py" validate \
     --file "$T/root/etc/awg/profiles/$BAD_ID.conf" >/dev/null
-printf '3\n6\n1\ny\n\n0\n' | menu_input >/dev/null
+printf '4\n6\n1\ny\n\n0\n' | menu_input >/dev/null
 [ ! -e "$T/root/etc/awg/profiles/$BAD_ID.conf" ]
 [ ! -e "$T/root/etc/awg/profiles/$BAD_ID.name" ]
 [ ! -e "$T/root/.transactions/active" ] || exit 1
+[ ! -e "$T/root/.lock" ] || exit 1
+
+# The benchmark validates its arguments before starting any download or core.
+printf '19\n1\n\n\n0\n' | menu_input > "$T/bench.out" 2>&1
+grep -q 'bench duration must be 5-' "$T/bench.out"
+printf '19\n5\nftp://example.com/x\n\n0\n' | menu_input > "$T/bench.out" 2>&1
+grep -q 'bench URL must start with http:// or https://' "$T/bench.out"
+# Only the menu takes people's commands.
+if run_cli status > "$T/gone.out" 2>&1; then exit 1; fi
+grep -q "proxy has no command 'status': run 'proxy' for the menu" "$T/gone.out"
+# Automatic updates are off until turned on under Updates; the daily timer is
+# there either way and does nothing while they are off.
+grep -q '^AUTO_UPDATE="off"' "$T/root/etc/settings.env"
+menu_status | grep -q '^updates:   automatic off'
+grep -q '^OnCalendar=\*-\*-\* 04:00:00$' "$T/proxy-unifi-autoupdate.timer"
+grep -q 'proxy-unifi _auto-update$' "$T/proxy-unifi-autoupdate.service"
+[ -f "$STATE/enabled_proxy-unifi-autoupdate_timer" ]
+run_cli _auto-update
+[ ! -e "$T/root/auto-update.last" ]
+printf '20\n4\n\n0\n' | menu_input >/dev/null
+grep -q '^AUTO_UPDATE="on"' "$T/root/etc/settings.env"
+menu_status | grep -q '^updates:   automatic on'
+printf '20\n4\n\n0\n' | menu_input >/dev/null
+grep -q '^AUTO_UPDATE="off"' "$T/root/etc/settings.env"
+# Keepalive and log level are in the WireGuard settings menu.
+printf '9\n6\n30\n\n0\n' | menu_input >/dev/null
+grep -q '^WG_KEEPALIVE="30"' "$T/root/etc/settings.env"
+printf '9\n6\n99999999\n\n0\n' | menu_input >/dev/null 2>&1
+grep -q '^WG_KEEPALIVE="30"' "$T/root/etc/settings.env"
+printf '9\n7\ninfo\n\n0\n' | menu_input >/dev/null
+grep -q '^LOGLEVEL="info"' "$T/root/etc/settings.env"
+
+# Several subscriptions: choose the subscription, then the node. A second one
+# is placed by hand (the sandbox has no network).
+mkdir -p "$T/root/etc/subscription/2"; chmod 700 "$T/root/etc/subscription/2"
+printf 'https://two.example/s' > "$T/root/etc/subscription/2/url.txt"
+printf 'Second' > "$T/root/etc/subscription/2/name"
+python3 - "$REPO/src" "$T/root/etc/subscription/2/catalog.json" <<'PY'
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import mksub
+links = "vless://b831381d-6324-4d53-ad4f-8cda48b30811@1.1.1.1:443?security=none&type=tcp#two-a\n" \
+        "vless://b831381d-6324-4d53-ad4f-8cda48b30811@1.0.0.1:443?security=none&type=tcp#two-b"
+json.dump(mksub.process_body(links.encode()), open(sys.argv[2], "w"))
+PY
+printf '2\n1\n2\n2\n\n0\n' | menu_input > "$T/sub2.out" 2>&1
+grep -q 'Second' "$T/sub2.out"
+[ "$(cat "$T/root/etc/engine")" = xray ]
+grep -q '@1.0.0.1:' "$T/root/etc/link.txt"
+python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["sub"] == "2"' \
+    "$T/root/etc/subscription/selected.json"
+printf '2\n0\n' | menu_input > "$T/sub-menu.out" 2>&1
+grep -q 'Active node: \[Second\] two-b' "$T/sub-menu.out"
+# rename 2, then remove 1 (asks first); 2 keeps its number and its selection
+printf '2\n5\n2\nRenamed\n\n0\n' | menu_input >/dev/null 2>&1
+[ "$(cat "$T/root/etc/subscription/2/name")" = Renamed ]
+printf '2\n4\n1\nn\n\n0\n' | menu_input >/dev/null 2>&1
+[ -d "$T/root/etc/subscription/1" ]
+printf '2\n4\n1\ny\n\n0\n' | menu_input >/dev/null 2>&1
+[ ! -e "$T/root/etc/subscription/1" ] && [ -d "$T/root/etc/subscription/2" ]
+[ -s "$T/root/etc/subscription/selected.json" ]
+# a per-subscription User-Agent, then back to the default
+printf '2\n8\n2\nv2rayN/7\n\n0\n' | menu_input >/dev/null 2>&1
+[ "$(cat "$T/root/etc/subscription/2/ua")" = v2rayN/7 ]
+printf '2\n8\n2\n\n\n0\n' | menu_input >/dev/null 2>&1
+[ ! -e "$T/root/etc/subscription/2/ua" ]
+# Refreshing all with no network: the failure is recorded, the catalog kept,
+# and downloads never hold the lock (the stub fetch below takes 3 s).
+cp "$T/root/bin/mksub.py" "$T/mksub.real"
+cat > "$T/root/bin/mksub.py" <<PY
+import runpy, sys, time
+if sys.argv[1:2] == ["fetch"]:
+    open("$T/fetching", "w").close()
+    time.sleep(3)
+    sys.exit("mksub: error: no network in the sandbox")
+sys.argv[0] = "$T/mksub.real"
+runpy.run_path("$T/mksub.real", run_name="__main__")
+PY
+run_cli sub-refresh-auto >/dev/null 2>&1 &
+_rp=$!; _i=0
+while [ ! -e "$T/fetching" ] && [ "$_i" -lt 200 ]; do _i=$((_i + 1)); sleep 0.05; done
+[ -e "$T/fetching" ] && [ ! -d "$T/root/.lock" ]
+wait "$_rp" || true
+cp "$T/mksub.real" "$T/root/bin/mksub.py"
+grep -q '^fail [0-9]* no network in the sandbox$' "$T/root/etc/subscription/2/status"
+[ -s "$T/root/etc/subscription/2/catalog.json" ]
+grep -q '@1.0.0.1:' "$T/root/etc/link.txt"
+[ ! -e "$T/root/.lock" ] || exit 1
+[ ! -e "$T/root/.transactions/active" ] || exit 1
+# A refresh that finishes after its subscription was replaced (same number,
+# another URL) is discarded: the new provider keeps its own nodes.
+python3 - "$REPO/src" "$T/other-catalog.json" <<'PY'
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import mksub
+json.dump(mksub.process_body(b"trojan://p@old.example.com:443?security=tls#old-provider"), open(sys.argv[2], "w"))
+PY
+CAT2_HASH="$(hash_file "$T/root/etc/subscription/2/catalog.json")"
+rm -f "$T/fetching"
+cat > "$T/root/bin/mksub.py" <<PY
+import runpy, sys, time
+if sys.argv[1:2] == ["fetch"]:
+    open("$T/fetching", "w").close()
+    time.sleep(3)
+    sys.stdout.write(open("$T/other-catalog.json").read())
+    sys.exit(0)
+sys.argv[0] = "$T/mksub.real"
+runpy.run_path("$T/mksub.real", run_name="__main__")
+PY
+run_cli sub-refresh-auto >/dev/null 2>&1 &
+_rp=$!; _i=0
+while [ ! -e "$T/fetching" ] && [ "$_i" -lt 200 ]; do _i=$((_i + 1)); sleep 0.05; done
+printf 'https://replacement.example/s' > "$T/root/etc/subscription/2/url.txt"
+wait "$_rp" || true
+cp "$T/mksub.real" "$T/root/bin/mksub.py"
+[ "$(hash_file "$T/root/etc/subscription/2/catalog.json")" = "$CAT2_HASH" ]
+printf 'https://two.example/s' > "$T/root/etc/subscription/2/url.txt"
+# Two refreshes overlap: the older one, finishing last, neither replaces the
+# newer catalog nor marks the newer success as a failure.
+cp "$T/root/etc/subscription/2/catalog.json" "$T/cat2.json"
+for _late in 'sys.stdout.write(open("'"$T"'/other-catalog.json").read())' 'sys.exit("mksub: error: late")'; do
+    rm -f "$T/fetching"
+    cat > "$T/root/bin/mksub.py" <<PY
+import os, runpy, sys, time
+if sys.argv[1:2] == ["fetch"]:
+    if os.path.exists("$T/fetching"):
+        sys.stdout.write(open("$T/cat2.json").read())
+        sys.exit(0)
+    open("$T/fetching", "w").close()
+    time.sleep(3)
+    $_late
+    sys.exit(0)
+sys.argv[0] = "$T/mksub.real"
+runpy.run_path("$T/mksub.real", run_name="__main__")
+PY
+    run_cli sub-refresh-auto >/dev/null 2>&1 &
+    _rp=$!; _i=0
+    while [ ! -e "$T/fetching" ] && [ "$_i" -lt 200 ]; do _i=$((_i + 1)); sleep 0.05; done
+    run_cli sub-refresh-auto >/dev/null 2>&1
+    wait "$_rp" || true
+    [ "$(hash_file "$T/root/etc/subscription/2/catalog.json")" = "$CAT2_HASH" ]
+    grep -q '^ok ' "$T/root/etc/subscription/2/status"
+done
+cp "$T/mksub.real" "$T/root/bin/mksub.py"
+# A subscription removed while the refresh runs is skipped; the ones after it
+# are still refreshed.
+mkdir -p "$T/root/etc/subscription/3" "$T/root/etc/subscription/4"
+printf 'https://three.example/s' > "$T/root/etc/subscription/3/url.txt"
+printf 'https://four.example/s' > "$T/root/etc/subscription/4/url.txt"
+cat > "$T/root/bin/mksub.py" <<PY
+import runpy, shutil, sys
+if sys.argv[1:2] == ["fetch"]:
+    shutil.rmtree("$T/root/etc/subscription/3", ignore_errors=True)
+    sys.exit("mksub: error: no network in the sandbox")
+sys.argv[0] = "$T/mksub.real"
+runpy.run_path("$T/mksub.real", run_name="__main__")
+PY
+run_cli sub-refresh-auto >/dev/null 2>&1 || true
+cp "$T/mksub.real" "$T/root/bin/mksub.py"
+grep -q '^fail [0-9]* no network in the sandbox$' "$T/root/etc/subscription/4/status"
+rm -rf "$T/root/etc/subscription/4"
+
+# The fallback watchdog: subscription 2 holds two-a (1.1.1.1) and two-b
+# (1.0.0.1, active). The pool is built with the module directly here; the
+# menu's wizard has its own checks.
+cat2="$T/root/etc/subscription/2/catalog.json"
+idof() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["nodes"][int(sys.argv[2])]["id"])' "$cat2" "$1"; }
+ida="$(idof 0)"; idb="$(idof 1)"
+python3 "$T/root/bin/mkfallback.py" add --pool "$T/root/etc/fallback.json" --sub 2 --catalog "$cat2" --index 2
+python3 "$T/root/bin/mkfallback.py" add --pool "$T/root/etc/fallback.json" --sub 2 --catalog "$cat2" --index 1
+printf 'FALLBACK="on"\n' >> "$T/root/etc/settings.env"      # a later line wins in load_settings
+echo "ok 40" > "$STATE/probe_2_$(printf %.8s "$ida")"
+echo "fail timeout" > "$STATE/probe_2_$(printf %.8s "$idb")"
+# #1 (two-b, active) is down: the switch comes on the 3rd run (FB_DOWN=3)
+run_cli fallback-check >/dev/null; run_cli fallback-check >/dev/null
+grep -q '@1.0.0.1:' "$T/root/etc/link.txt"
+run_cli fallback-check > "$T/fb-run.out"
+grep -q '@1.1.1.1:' "$T/root/etc/link.txt"
+grep -q 'switch #1 -> #2' "$T/fb-run.out"
+grep -q '#1 offline after 3 failed checks: timeout' "$T/root/fallback.last"
+grep -q '^FALLBACK="on"' "$T/root/etc/settings.env"      # a watchdog switch keeps it on
+menu_status | grep -q '^fallback:  on, active #2 of 2'
+# a held lock skips the run: not even a check is recorded
+echo "ok 40" > "$STATE/probe_2_$(printf %.8s "$idb")"
+FB_STATE_HASH="$(hash_file "$T/run/fallback.state")"
+mkdir "$T/root/.lock"; sleep 300 & echo $! > "$T/root/.lock/pid"
+run_cli fallback-check >/dev/null
+[ "$(hash_file "$T/run/fallback.state")" = "$FB_STATE_HASH" ]
+kill "$(cat "$T/root/.lock/pid")"; rm -rf "$T/root/.lock"
+# a stopped service is never started by a run
+svc stop; run_cli fallback-check >/dev/null
+if menu_status 2>/dev/null | grep -q '^service:   active'; then exit 1; fi
+svc start
+# a stale switch is refused: the expected active node is not the real one
+if run_cli _fallback-apply 2 "$idb" "$(printf '0%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64)" >/dev/null 2>&1; then exit 1; fi
+grep -q '@1.1.1.1:' "$T/root/etc/link.txt"
+# ... nor when the user stopped the service meanwhile (it stays stopped),
+svc stop
+if run_cli _fallback-apply 2 "$idb" "$ida" >/dev/null 2>&1; then exit 1; fi
+if menu_status 2>/dev/null | grep -q '^service:   active'; then exit 1; fi
+svc start
+# ... nor to a node that left the pool meanwhile.
+cp "$T/root/etc/fallback.json" "$T/pool.keep"
+python3 "$T/root/bin/mkfallback.py" remove --pool "$T/root/etc/fallback.json" --position 1
+if run_cli _fallback-apply 2 "$idb" "$ida" >/dev/null 2>&1; then exit 1; fi
+cp "$T/pool.keep" "$T/root/etc/fallback.json"
+grep -q '@1.1.1.1:' "$T/root/etc/link.txt"
+# importing a link by hand turns fallback off and keeps the pool
+menu_status | grep -q '^fallback:  on, active #2 of 2'
+printf '1\ny\n%s\n\n0\n' "$LINK" | menu_input >/dev/null 2>&1
+grep -q '^FALLBACK="off"' "$T/root/etc/settings.env"
+[ -s "$T/root/etc/fallback.json" ]
+menu_status | grep -q '^fallback:  off'
+[ ! -e "$T/root/.lock" ] || exit 1
+
+# The fallback menu and its wizard: 2 nodes (two-b, then two-a), keep the
+# order, Balanced, return to higher priority, turn it on. Turning on applies
+# the highest-priority node that answers.
+printf '3\n0\n' | menu_input > "$T/fb-menu.out" 2>&1
+grep -q '^Fallback: off — balanced (every 20 s' "$T/fb-menu.out"
+grep -q '^ 8. Turn fallback on/off$' "$T/fb-menu.out"
+printf '3\n1\n2\n2\n1\n\n2\ny\ny\n\n0\n' | menu_input > "$T/fb-wizard.out" 2>&1
+grep -q '^FALLBACK="on"' "$T/root/etc/settings.env"
+[ -f "$STATE/enabled_proxy-unifi-fallback_timer" ]
+grep -q '@1.0.0.1:' "$T/root/etc/link.txt"
+# The watchdog's switches and errors reach the journal and View logs.
+grep -q '^SyslogLevel=notice$' "$T/proxy-unifi-fallback.service"
+printf '16\n5\n\n0\n' | menu_input | grep -q -- '-u proxy-unifi -u proxy-unifi-fallback -u proxy-unifi-autoupdate -n 5 --no-pager'
+printf '0\n' | menu_input > "$T/menu-on.out" 2>&1
+grep -q 'Fallback:   on, active #1 of 2' "$T/menu-on.out"
+# choosing a node by hand asks first: "n" changes nothing, "y" turns fallback
+# off and keeps the pool
+printf '2\n1\nn\n\n0\n' | menu_input >/dev/null 2>&1
+grep -q '^FALLBACK="on"' "$T/root/etc/settings.env"
+grep -q '@1.0.0.1:' "$T/root/etc/link.txt"
+printf '2\n1\ny\n1\n\n0\n' | menu_input >/dev/null 2>&1
+grep -q '^FALLBACK="off"' "$T/root/etc/settings.env"
+grep -q '@1.1.1.1:' "$T/root/etc/link.txt"
+[ ! -f "$STATE/enabled_proxy-unifi-fallback_timer" ]
+[ -s "$T/root/etc/fallback.json" ]
+# empty or invalid answers never save a half-built pool
+cp "$T/root/etc/fallback.json" "$T/pool.before"
+printf '3\n1\nx\n\n\n0\n' | menu_input >/dev/null 2>&1
+printf '3\n1\n2\n2\n9\n\n\n0\n' | menu_input >/dev/null 2>&1
+cmp "$T/pool.before" "$T/root/etc/fallback.json"
+# reorder, remove, add, timing, return, test
+printf '3\n4\n2 1\n\n0\n' | menu_input >/dev/null 2>&1
+python3 -c 'import json,sys; n=json.load(open(sys.argv[1]))["nodes"]; assert [e["meta"]["label"] for e in n]==["two-a","two-b"], n' "$T/root/etc/fallback.json"
+printf '3\n3\n2\n\n0\n' | menu_input >/dev/null 2>&1
+python3 -c 'import json,sys; n=json.load(open(sys.argv[1]))["nodes"]; assert [e["meta"]["label"] for e in n]==["two-a"], n' "$T/root/etc/fallback.json"
+printf '3\n2\n1\n2\n\n0\n' | menu_input >/dev/null 2>&1
+python3 -c 'import json,sys; n=json.load(open(sys.argv[1]))["nodes"]; assert [e["meta"]["label"] for e in n]==["two-b","two-a"], n' "$T/root/etc/fallback.json"
+printf '3\n5\n1\n\n0\n' | menu_input >/dev/null 2>&1
+grep -q '^FB_INTERVAL="10"' "$T/root/etc/settings.env" && grep -q '^FB_UP="3"' "$T/root/etc/settings.env"
+printf '3\n5\n4\n700\n30\n2\n4\n8\n\n0\n' | menu_input >/dev/null 2>&1      # custom; 700 is re-asked
+grep -q '^FB_INTERVAL="30"' "$T/root/etc/settings.env" && grep -q '^FB_TIMEOUT="8"' "$T/root/etc/settings.env"
+printf '3\n6\n\n0\n' | menu_input >/dev/null 2>&1
+grep -q '^FB_RETURN="off"' "$T/root/etc/settings.env"
+printf '3\n7\n\n0\n' | menu_input > "$T/fb-test.out" 2>&1
+[ "$(grep -c 'online' "$T/fb-test.out")" -ge 2 ]
+# turning on from the menu; removing a node while on leaves one: fallback turns off
+printf '3\n8\n\n0\n' | menu_input >/dev/null 2>&1
+grep -q '^FALLBACK="on"' "$T/root/etc/settings.env"
+printf '3\n3\n1\n\n0\n' | menu_input > "$T/fb-remove.out" 2>&1
+grep -q '^FALLBACK="off"' "$T/root/etc/settings.env"
+grep -q 'fewer than 2 pool nodes' "$T/fb-remove.out"
+# An order is digits and spaces: "*" is refused with a hint, never expanded to file names.
+printf '3\n4\n*\n\n0\n' | menu_input > "$T/fb-order.out" 2>&1
+grep -q 'Enter the positions as numbers separated by spaces' "$T/fb-order.out"
+if grep -q 'invalid int value' "$T/fb-order.out"; then exit 1; fi
+# "Add a node" reports a damaged pool file before asking anything.
+cp "$T/root/etc/fallback.json" "$T/pool.good"
+printf '{"schema": 1, "nodes": [{"sub": "x"}]}' > "$T/root/etc/fallback.json"
+printf '3\n2\n\n0\n' | menu_input > "$T/fb-add-bad.out" 2>&1
+grep -q 'fallback pool file is malformed' "$T/fb-add-bad.out"
+if grep -q 'Position in the pool' "$T/fb-add-bad.out"; then exit 1; fi
+cp "$T/pool.good" "$T/root/etc/fallback.json"
+[ ! -e "$T/root/.lock" ] || exit 1
+[ ! -e "$T/root/.transactions/active" ] || exit 1
+
+# "Add a node" adds to the pool as it is when saving: a change made while the
+# user was picking (a refresh marking an entry missing) is kept.
+{ printf '3\n2\n'; sleep 2
+  python3 - "$T/root/etc/fallback.json" <<'PY'
+import json, sys
+pool = json.load(open(sys.argv[1]))
+pool["nodes"][0]["missing"] = True
+json.dump(pool, open(sys.argv[1], "w"))
+PY
+  printf '1\n2\n\n0\n'; } | menu_input > "$T/fb-add-race.out" 2>&1
+python3 -c 'import json,sys; n=json.load(open(sys.argv[1]))["nodes"]
+assert [(e["meta"]["label"], e["missing"]) for e in n] == [("two-b", False), ("two-a", True)], n' "$T/root/etc/fallback.json"
+# "Remove" names a position in the pool shown: a pool changed meanwhile is
+# refused and nothing is removed.
+{ printf '3\n3\n'; sleep 2
+  python3 - "$T/root/etc/fallback.json" <<'PY'
+import json, sys
+pool = json.load(open(sys.argv[1]))
+pool["nodes"].reverse()
+json.dump(pool, open(sys.argv[1], "w"))
+PY
+  printf '1\n\n0\n'; } | menu_input > "$T/fb-remove-race.out" 2>&1
+grep -q 'fallback pool changed while you were choosing' "$T/fb-remove-race.out"
+python3 -c 'import json,sys; n=json.load(open(sys.argv[1]))["nodes"]
+assert [e["meta"]["label"] for e in n] == ["two-a", "two-b"], n' "$T/root/etc/fallback.json"
+# Removing the active node from the pool says what happens next, and the next
+# check moves to the best pool node. Subscription 3 is a copy of 2.
+cp -Rp "$T/root/etc/subscription/2" "$T/root/etc/subscription/3"
+rm -f "$T/root/etc/fallback.json"
+for _e in 3:1 2:1 2:2; do
+    python3 "$T/root/bin/mkfallback.py" add --pool "$T/root/etc/fallback.json" --sub "${_e%:*}" \
+        --catalog "$T/root/etc/subscription/${_e%:*}/catalog.json" --index "${_e#*:}"
+done
+echo "ok 40" > "$STATE/probe_3_$(printf %.8s "$ida")"
+printf '3\n8\n\n0\n' | menu_input >/dev/null 2>&1
+grep -q '^FALLBACK="on"' "$T/root/etc/settings.env"
+python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["sub"] == "2"' "$T/root/etc/subscription/selected.json"
+printf '3\n3\n2\n\n0\n' | menu_input > "$T/fb-remove-active.out" 2>&1
+grep -q 'the next check switches to the highest-priority node that answers' "$T/fb-remove-active.out"
+grep -q '^FALLBACK="on"' "$T/root/etc/settings.env"
+run_cli fallback-check >/dev/null
+python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["sub"] == "3"' "$T/root/etc/subscription/selected.json"
+[ ! -e "$T/root/.lock" ] || exit 1
+
+# Removing the subscription of the active node, with fallback on and 2 pool
+# nodes left, says the next check switches (not "unchanged").
+python3 "$T/root/bin/mkfallback.py" add --pool "$T/root/etc/fallback.json" --sub 2 \
+    --catalog "$T/root/etc/subscription/2/catalog.json" --index 1
+python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["sub"] == "3"' "$T/root/etc/subscription/selected.json"
+printf '2\n4\n3\ny\n\n0\n' | menu_input > "$T/sub-remove-active.out" 2>&1
+grep -q 'the next check switches to the highest-priority node that answers' "$T/sub-remove-active.out"
+if grep -q 'active tunnel is unchanged' "$T/sub-remove-active.out"; then exit 1; fi
+grep -q '^FALLBACK="on"' "$T/root/etc/settings.env"
+# A node missing after a refresh does not count against the pool's size: removing
+# another node leaves fallback on, and the main menu says it is inactive.
+cp -Rp "$T/root/etc/subscription/2" "$T/root/etc/subscription/4"
+python3 "$T/root/bin/mkfallback.py" add --pool "$T/root/etc/fallback.json" --sub 4 \
+    --catalog "$T/root/etc/subscription/4/catalog.json" --index 1
+python3 - "$T/root/etc/fallback.json" <<'PY'
+import json, sys
+pool = json.load(open(sys.argv[1]))
+assert [(e["sub"], e["meta"]["label"]) for e in pool["nodes"]] == [("2", "two-b"), ("2", "two-a"), ("4", "two-a")], pool
+pool["nodes"][1]["missing"] = True
+json.dump(pool, open(sys.argv[1], "w"))
+PY
+printf '3\n3\n3\n\n0\n' | menu_input >/dev/null 2>&1
+grep -q '^FALLBACK="on"' "$T/root/etc/settings.env"
+printf '0\n' | menu_input > "$T/menu-inactive.out" 2>&1
+grep -q 'Fallback:   on, .*inactive: fewer than 2 pool nodes are available' "$T/menu-inactive.out"
+# A new interval while fallback is on restarts the timer, so systemd uses it.
+: > "$STATE/systemctl.log"
+printf '3\n5\n3\n\n0\n' | menu_input >/dev/null 2>&1
+grep -q '^FB_INTERVAL="60"' "$T/root/etc/settings.env"
+grep -q '^restart proxy-unifi-fallback.timer$' "$STATE/systemctl.log"
+python3 - "$T/root/etc/fallback.json" <<'PY'
+import json, sys
+pool = json.load(open(sys.argv[1]))
+pool["nodes"][1]["missing"] = False                                # back after a refresh
+json.dump(pool, open(sys.argv[1], "w"))
+PY
+: > "$STATE/systemctl.log"
+printf '3\n8\n\n3\n8\n\n0\n' | menu_input >/dev/null 2>&1      # off, then on again
+grep -q '^restart proxy-unifi-fallback.timer$' "$STATE/systemctl.log"
 [ ! -e "$T/root/.lock" ] || exit 1
 
 [ ! -e "$STATE/stale-lock" ] || { echo "lock recorded a dead owner" >&2; exit 1; }
@@ -500,7 +919,7 @@ no_run_dirs
 # A menu left open across an update (the daily timer) stops before it calls
 # the new helpers with its old code.
 { until [ -n "$(find "$T/root" -maxdepth 1 -name '.run.*')" ]; do sleep 0.1; done; sleep 0.5
-  echo 'main 0123456789abcdef0123456789abcdef01234567' > "$T/root/version"; printf '14\n\n0\n'; } \
+  echo 'experimental 0123456789abcdef0123456789abcdef01234567' > "$T/root/version"; printf '15\n\n0\n'; } \
     | menu_input > "$T/updated.out" 2>&1
 grep -q "proxy-unifi was updated meanwhile: run 'proxy' again." "$T/updated.out"
 if grep -q '^service:' "$T/updated.out"; then exit 1; fi

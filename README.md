@@ -65,6 +65,60 @@ everything through the selected proxy or AWG outbound. Proxy-link modes need no
 remote WireGuard server; AWG mode connects to the remote AmneziaWG peer in the
 selected profile.
 
+## Kernel WireGuard ingress (Xray and sing-box)
+
+For Xray and sing-box links and Xray JSON profiles, the gateway's kernel can
+terminate the UniFi VPN Client's WireGuard instead of the core. This mode is off
+on `main` (it is the default on `experimental`): turn it on in `proxy` →
+WireGuard settings → Ingress (`kernel`). Xray's own WireGuard
+decrypts in userspace, one packet at a time: on a UCG-Ultra that held the tunnel
+near 35 Mbit/s while the proxy outbound alone reached ~350 Mbit/s. On the same
+gateway, the kernel path measured ~180 Mbit/s at half the CPU.
+
+The kernel WireGuard device uses the same port, keys and MTU, so nothing changes
+in the UniFi VPN Client. It lives in a private network namespace; decrypted
+traffic leaves through a veth pair, and TPROXY hands every TCP and UDP connection
+to the core, which routes it exactly as before (same inbound tag; Xray keeps its
+sniffing). sing-box runs a copy of its config with a `tproxy` inbound in place of
+its WireGuard endpoint. AmneziaWG profiles keep their own WireGuard.
+
+- **Fallback:** if any setup step fails, or the core does not come up on this
+  path (a failed health check after a restart, or three failures in a row), the
+  service runs the core's own WireGuard instead. **Check status** shows the path in use
+  and why; **Restart** tries the kernel path again.
+- **Switch:** `proxy` → WireGuard settings → Ingress (`kernel` or `userspace`).
+- **Firewall rewrites:** if the UniFi controller rewrites the firewall or routing
+  rules, the guard timer restores them within 30 seconds.
+- **UDP replies from ports the gateway listens on:** the core answers transparent UDP
+  from the remote address and port, which fails for ports the gateway itself holds
+  (UniFi's STUN on 3478, for example). Those replies are lost; **Check status**
+  lists the ports. TCP is unaffected.
+- **Privilege:** only in this mode, the core gets `CAP_NET_RAW`, which
+  transparent sockets require, and `CAP_NET_BIND_SERVICE`, so it can answer UDP
+  from remote ports below 1024 (DNS, QUIC).
+- **Private addresses:** as with Xray's WireGuard inbound, direct (freedom) routes
+  refuse private and loopback targets for tunnel clients. sing-box configs have
+  no direct route: everything goes to the proxy.
+- **LAN route (off by default; needs the kernel ingress):** in the menu under WireGuard settings. LAN traffic that a Policy Table route sends to this
+  VPN Client is routed into a second proxy-unifi veth pair instead of being
+  encrypted, and
+  reaches the core without both WireGuard passes, in full-size packets. UniFi still processes it first: its
+  marking, NAT (DNS interception, hotspot), its other routing tables, and its
+  FORWARD firewall. The firewall sees `pu-lr0` instead of `wgclt` as the egress
+  interface, so rules written for the VPN zone's interface do not match; rules by
+  address or by LAN interface still do. Only replies to connections the gateway
+  forwarded into the pair come back from it, and UniFi's FORWARD chain (its
+  threat blocklists included) decides on them as on replies from `wgclt`. Traffic the gateway itself sends
+  through the VPN client (such as UniFi's DNS forwarder for it) takes the pair
+  too, and only its replies reach the gateway. **Check status** shows `lan route` with how many TCP connections
+  UniFi's firewall let through; it reports `blocked` if strict reverse-path
+  filtering (`rp_filter=1`) rules the mode out.
+- **Measure:** the third line of the **Speed test** tests the full tunnel through the
+  gateway's own VPN Client.
+- **Installing an older version:** versions without this mode cannot remove it,
+  and it would keep the WireGuard port. Run `systemctl stop proxy-unifi` first
+  (or reboot after installing).
+
 ## Compatibility
 
 This package is compatible with UniFi OS 4.x or newer and requires the gateway's
@@ -162,8 +216,12 @@ one with a salt `prefix` is refused, since neither core supports it.
 
 ## Subscriptions and JSON pools
 
-The subscription menu accepts HTTPS subscriptions containing plain-text or
-base64-encoded share links, plus Xray JSON client profiles with routing balancers.
+The Subscriptions menu keeps up to 20 HTTPS subscriptions at once, each with its
+own number, name (the provider's title, or the URL's host; you can rename it)
+and, if a provider needs one, its own User-Agent. To choose the active node you
+pick the subscription first, then the node (with a single subscription the first
+step is skipped). Subscriptions contain plain-text or base64-encoded share links,
+plus Xray JSON client profiles with routing balancers.
 Node names remain Unicode, including Cyrillic and emoji. Selecting a node applies
 it through the same validated import path as a single share link.
 Clash YAML, SIP008, sing-box JSON, WireGuard, AnyTLS, Naive, and SSH subscription
@@ -172,9 +230,15 @@ formats are not currently parsed.
 Each installation creates a random persistent device UUID and sends it as
 `x-hwid` to the subscription origin. The header is not forwarded across a
 cross-origin redirect. The default User-Agent is `Happ/2.0` and can be
-changed from the subscription menu for provider compatibility. A persistent
-systemd timer refreshes the catalog at the configured interval; if a selected
-node disappears or matches ambiguously, the active tunnel is kept unchanged.
+changed from the Subscriptions menu, for all subscriptions or for one. A
+persistent systemd timer refreshes every subscription in the background at the
+configured interval; one failing provider keeps its nodes and does not stop the
+others, and downloads never block the menu or the fallback watchdog. After a
+refresh the selected node is found again by its exact content; if that changed,
+by its name, protocol and server. When the provider moved it to a new server, a
+node with the same name and protocol takes its place, and among several such
+nodes the one at the same list position wins. If none fits, the active tunnel is
+kept unchanged.
 
 Provider JSON is not executed byte-for-byte. proxy-unifi validates target
 addresses, routing references, balancers, observatories, DNS, and resource
@@ -182,6 +246,43 @@ limits; removes provider listeners and control surfaces; and inserts its own
 WireGuard inbound. Provider outbounds, routing rules, balancer strategies,
 health probes, and failover tags otherwise remain intact. Profiles that cannot
 be projected safely are rejected before xray-core is started.
+
+Routing rules that depend on source/user identity or the provider's local entry
+address or port are rejected when they apply to the retained inbound. This
+includes `source`, `sourceIP`, `sourcePort`, `user`, `localIP` and `localPort`.
+Rules restricted to removed inbounds are discarded. Routing webhooks are not
+supported: they can send connection metadata through a separate HTTP client,
+outside the profile's configured outbounds.
+
+## Fallback pool
+
+Main menu 3 sets up a pool of 2-10 nodes, from any of your subscriptions, in
+priority order. While fallback is on, a watchdog checks the active node through
+the tunnel at a set interval. When it fails a set number of checks in a row it
+counts as offline, and the tunnel moves to the next node in priority order that
+answers right now. With "return to higher priority" on, the tunnel goes back to a
+better node once it has passed a set number of checks in a row. If no pool node
+answers (for example while the internet connection is down), it checks one node
+per interval instead of all of them, to spare the gateway's CPU.
+
+The wizard asks for the number of nodes, each node (subscription, then node),
+their order, and the timing:
+
+| Preset | Check every | Offline after | Back online after |
+|---|---|---|---|
+| Fast | 10 s | 3 failed checks (~30 s) | 3 good checks |
+| Balanced (default) | 20 s | 3 failed checks (~1 min) | 5 good checks |
+| Relaxed | 60 s | 3 failed checks (~3 min) | 5 good checks |
+
+Custom timing sets each value (and the seconds per check) yourself. A switch
+applies the node like choosing it by hand, so open connections are reset; with
+nodes on kernel ingress that takes about 1-3 s, while a node on its core's own
+WireGuard makes the UniFi VPN Client reconnect, up to ~15 s. Choosing a
+node yourself (a link, a subscription node, a JSON or AmneziaWG profile) asks
+first and then turns fallback off; the pool is kept. If the problem is between
+UniFi and the core rather than the node, the watchdog does not switch and
+**Check status** says so. Every switch is logged (**View logs**) and shown as "Last
+switch" in the menu.
 
 ## AmneziaWG profiles
 
@@ -218,11 +319,13 @@ the DNS advertised to UniFi remains the global value under **WireGuard settings*
 
 Run `proxy`: everything is in its menu.
 
-- **Connections:** a single link, a subscription, AmneziaWG profiles, and Xray
-  JSON profiles; the current server and config.
+- **Connections:** a single link, subscriptions, the fallback pool, AmneziaWG
+  profiles, and Xray JSON profiles; the current server and config.
 - **UniFi side:** the WireGuard VPN Client config, new keys, and the WireGuard
-  settings (port, MTU, DNS).
-- **Tests:** the ping test and its protocol.
+  settings (port, MTU, DNS, ingress, LAN route, keepalive, log level).
+- **Tests:** the ping test and its protocol, and the **Speed test**: the WAN
+  alone, the active outbound alone (no WireGuard), and the full tunnel through
+  the gateway's VPN Client, with gateway and core CPU use.
 - **Service:** start, stop, restart, status, logs, and autostart.
 - **Updates:** proxy-unifi, the proxy cores, the geo files, automatic updates,
   and version info (see [Update](#update)). Then **Uninstall**.
@@ -286,7 +389,7 @@ Remote installer files are pinned to one immutable GitHub commit for each run.
 Core archives and geo assets must pass their published SHA-256 checks before
 activation, and failed core/service updates restore the previous files.
 
-Re-running the installer only overwrites `bin/` (script + binaries) and the `systemd` unit. Your WireGuard keys, added proxy link, subscription catalog, AmneziaWG profiles, and client settings (DNS, MTU) persist — the UniFi WireGuard client keeps working without any changes required.
+Re-running the installer only overwrites `bin/` (script + binaries) and the `systemd` unit. Your WireGuard keys, added proxy link, subscriptions, fallback pool, AmneziaWG profiles, and client settings (DNS, MTU) persist — the UniFi WireGuard client keeps working without any changes required.
 
 ## Uninstall
 

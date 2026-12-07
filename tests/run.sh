@@ -46,23 +46,108 @@ sha256_of() {
     else shasum -a 256 "$1" | awk '{print $1}'; fi
 }
 
+# start_bulk_server <dir>: serve 64 MB per GET on a free loopback port and set
+# _bulk_pid/_bulk_port. bench_lib <dir> writes the CLI's bench helper as a lib.
+start_bulk_server() {
+    cat > "$1/bulk.py" <<'BULK'
+import http.server, os, sys
+class Bulk(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        chunk, count = bytes(1 << 20), 64
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(chunk) * count))
+        self.end_headers()
+        try:
+            for _ in range(count):
+                self.wfile.write(chunk)
+        except OSError:
+            pass
+    def log_message(self, *args):
+        pass
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Bulk)
+with open(sys.argv[1] + ".tmp", "w") as f: f.write(str(server.server_address[1]))
+os.rename(sys.argv[1] + ".tmp", sys.argv[1])
+server.serve_forever()
+BULK
+    python3 "$1/bulk.py" "$1/bulk.port" >/dev/null 2>&1 &
+    _bulk_pid=$!; _i=0
+    while [ ! -s "$1/bulk.port" ] && [ "$_i" -lt 100 ]; do
+        _i=$((_i + 1)); sleep 0.05 2>/dev/null || sleep 1
+    done
+    _bulk_port="$(cat "$1/bulk.port" 2>/dev/null)"
+}
+bench_lib() {
+    {
+        # shellcheck disable=SC2016 # $1 belongs to the generated library.
+        echo 'have() { command -v "$1" >/dev/null 2>&1; }'
+        echo 'py() { python3 "$@"; }'
+        sed -n '/^BENCH_STREAMS=/p; /^_bench_run() {/,/^}/p' "$SRC/proxy-unifi"
+    } > "$1/bench-lib.sh"
+}
+
+# fn_src <function>...: print those functions from the CLI, one-liners included.
+fn_src() {
+    for _fn in "$@"; do
+        awk -v name="$_fn" '
+            !inside && index($0, name "() {") == 1 {
+                print
+                if ($0 !~ /}[[:space:]]*$/) inside = 1
+                next
+            }
+            inside { print; if ($0 ~ /^}/) inside = 0 }
+        ' "$SRC/proxy-unifi"
+    done
+}
+
 # -------------------------------------------------------------------------
 # tier 1: static analysis
 # -------------------------------------------------------------------------
 static_tests() {
     echo "== static =="
+    if _settings_test="$(python3 "$ROOT/tests/test_settings.py" 2>&1)"; then
+        ok "locked menu actions preserve current unrelated settings"
+    else
+        bad "locked menu actions preserve current unrelated settings"
+        printf '%s\n' "$_settings_test"
+    fi
+    if _menu_guard_test="$(python3 "$ROOT/tests/test_menu_guards.py" 2>&1)"; then
+        ok "menu answers apply to what was shown and menu scratch is cleaned up"
+    else
+        bad "menu answers apply to what was shown and menu scratch is cleaned up"
+        printf '%s\n' "$_menu_guard_test"
+    fi
+    if _import_test="$(python3 "$ROOT/tests/test_import_snapshot.py" 2>&1)"; then
+        ok "JSON imports validate and retain one bounded input snapshot"
+    else
+        bad "JSON imports validate and retain one bounded input snapshot"
+        printf '%s\n' "$_import_test"
+    fi
+    if _ingress_order_test="$(python3 "$ROOT/tests/test_ingress_order.py" 2>&1)"; then
+        ok "ingress guard repairs INPUT ordering and preserves foreign rules"
+    else
+        bad "ingress guard repairs INPUT ordering and preserves foreign rules"
+        printf '%s\n' "$_ingress_order_test"
+    fi
+    if _route_diag_test="$(python3 "$ROOT/tests/test_route_diag.py" 2>&1)"; then
+        ok "route diagnostic counts only a real 200 download"
+    else
+        bad "route diagnostic counts only a real 200 download"
+        printf '%s\n' "$_route_diag_test"
+    fi
     # ShellCheck is the slowest static check; run it alongside the others and
     # report it at the end of this tier.
     _sc_log=""
     if have shellcheck; then
         _sc_log="$(mktemp)"
         shellcheck -s sh "$SRC/proxy-unifi" "$SRC/on_boot.sh" "$ROOT/install.sh" \
-            "$ROOT/tests/run.sh" "$ROOT/tests/lifecycle.sh" > "$_sc_log" 2>&1 &
+            "$ROOT/tests/run.sh" "$ROOT/tests/lifecycle.sh" "$ROOT/tests/ingress-lab.sh" \
+            "$ROOT/tools/lan-route-diag.sh" > "$_sc_log" 2>&1 &
         _sc_pid=$!
     else printf '  skip shellcheck (not installed)\n'; fi
     if have dash; then
         _d=0
-        for f in "$SRC/proxy-unifi" "$SRC/on_boot.sh" "$ROOT/install.sh" "$ROOT/tests/lifecycle.sh"; do
+        for f in "$SRC/proxy-unifi" "$SRC/on_boot.sh" "$ROOT/install.sh" "$ROOT/tests/lifecycle.sh" \
+                 "$ROOT/tests/ingress-lab.sh"; do
             dash -n "$f" 2>/dev/null || _d=1
         done
         if [ "$_d" = 0 ]; then ok "dash -n"; else bad "dash -n"; fi
@@ -86,7 +171,7 @@ PY
         then ok "systemd verifies unifi-common boot unit"; else bad "systemd verifies unifi-common boot unit"; fi
     fi
     rm -rf "$_ud"
-    if python3 -m py_compile "$SRC"/mkxray.py "$SRC"/mksingbox.py "$SRC"/mksub.py "$SRC"/mkawg.py "$SRC"/mkjson.py "$SRC"/proxylib.py "$SRC"/safeexec.py 2>/dev/null
+    if python3 -m py_compile "$SRC"/mkxray.py "$SRC"/mksingbox.py "$SRC"/mksub.py "$SRC"/mkawg.py "$SRC"/mkjson.py "$SRC"/mkfallback.py "$SRC"/proxylib.py "$SRC"/safeexec.py 2>/dev/null
     then ok "python compile"; else bad "python compile"; fi
     rm -rf "$SRC/__pycache__"
     if grep -Fq "sys.version_info < (3, 9)" "$ROOT/install.sh" \
@@ -146,7 +231,7 @@ PY
     {
         echo "ABIN='$_aw/amnezia-box'; AWG_CORE_VERSION=3.1.20261116"
         echo 'fatal() { exit 1; }; cmd_install_awg() { return 1; }'
-        sed -n '/^_awg_version_ok() {/,/^}/p; /^ensure_awg() {/,/^}/p' "$SRC/proxy-unifi"
+        fn_src _awg_version_ok ensure_awg
         echo 'ensure_awg'
     } > "$_aw/e.sh"
     if sh "$_aw/e.sh" 2>/dev/null; then bad "a failed AmneziaWG update rejects the older core"
@@ -158,16 +243,16 @@ PY
     {
         echo "SETTINGS='$_rr/settings.env'; SERVICE_FILE='$_rr/unit'; SERVICE_NAME=proxy-unifi; FB_SERVICE_NAME=f"
         cat <<'SH'
-WG_PORT=51999
-systemctl() { :; }; fw_reconcile() { :; }; write_refresh_timer() { :; }
-write_service() { echo "$WG_PORT" > "$SERVICE_FILE"; }
+INGRESS=kernel
+systemctl() { :; }; sub_any() { return 1; }; fw_reconcile() { :; }; write_fallback_timer() { :; }
+write_service() { echo "$INGRESS" > "$SERVICE_FILE"; }
 SH
-        sed -n '/^_uint() {/p; /^load_settings() {/,/^}/p; /^restore_runtime_state() {/,/^}/p' "$SRC/proxy-unifi"
+        fn_src _uint _in_range load_settings restore_runtime_state
         # shellcheck disable=SC2016 # expands in the generated script
         echo 'mkdir -p "$1/s"; : > "$1/s/runtime-state"; restore_runtime_state "$1/s"; cat "$SERVICE_FILE"'
     } > "$_rr/r.sh"
-    printf 'WG_PORT="51821"\n' > "$_rr/settings.env"; : > "$_rr/unit"
-    if [ "$(sh "$_rr/r.sh" "$_rr" 2>/dev/null)" = 51821 ]; then ok "a rollback renders the unit from the restored settings"
+    printf 'INGRESS="userspace"\n' > "$_rr/settings.env"; : > "$_rr/unit"
+    if [ "$(sh "$_rr/r.sh" "$_rr" 2>/dev/null)" = userspace ]; then ok "a rollback renders the unit from the restored settings"
     else bad "a rollback renders the unit from the restored settings"; fi
     rm -rf "$_rr"
 
@@ -177,7 +262,7 @@ SH
         echo '_uint() { case "$1" in ""|*[!0-9]*) return 1;; *) return 0;; esac; }'
         echo 'SUB_USER_AGENT_DEFAULT="Happ/2.0"'
         echo 'SUB_USER_AGENT_LEGACY_DEFAULT="proxy-unifi/1.1"'
-        sed -n '/^load_settings() {/,/^}/p' "$SRC/proxy-unifi"
+        fn_src load_settings
     } > "$_ud/ua-lib.sh"
     cat > "$_ud/ua-check.sh" <<'SH'
 . "$1"
@@ -202,8 +287,8 @@ PY
 
     _ed="$(mktemp -d)"
     {
-        sed -n '/^wg_endpoint() {/,/^}/p' "$SRC/proxy-unifi"
-        sed -n '/^format_endpoint() {/,/^}/p' "$SRC/proxy-unifi"
+        fn_src wg_endpoint
+        fn_src format_endpoint
         cat <<'SH'
 WG_LISTEN="127.0.0.1"; WG_PORT="51821"
 [ "$(wg_endpoint)" = "127.0.0.1:51821" ] || exit 1
@@ -217,7 +302,7 @@ SH
     else bad "CLI WireGuard endpoint formats IPv6"; fi
     rm -rf "$_ed"
 
-    _ping_proxy="$(sed -n '/^ping_proxy() {/,/^}/p' "$SRC/proxy-unifi")"
+    _ping_proxy="$(fn_src _probe_start ping_proxy)"
     # shellcheck disable=SC2016 # Match literal variables in the extracted source.
     if printf '%s\n' "$_ping_proxy" | grep -Fq '_proxy_scheme="socks5h"' \
        && printf '%s\n' "$_ping_proxy" | grep -Fq '_proxy_scheme="socks5"' \
@@ -228,9 +313,9 @@ SH
     {
         echo 'py() { python3 "$@"; }'
         sed -n 's/^AWG_CORE_VERSION="\([^"]*\)"/AWG_CORE_VERSION="\1"/p' "$SRC/proxy-unifi"
-        sed -n '/^xray_min_safe_sha256() {/,/^}/p' "$SRC/proxy-unifi"
-        sed -n '/^awg_core_sha256() {/,/^}/p' "$SRC/proxy-unifi"
-        sed -n '/^xray_tag_at_least() {/,/^}/p' "$SRC/proxy-unifi"
+        fn_src xray_min_safe_sha256
+        fn_src awg_core_sha256
+        fn_src xray_tag_at_least
         cat <<'SH'
 [ "$(xray_min_safe_sha256 64)" = aa11c3685c71da0ffc71e511db50404609e7e963bb914b048f59a6a00af8930e ]
 [ "$(xray_min_safe_sha256 arm64-v8a)" = 89cfe01674d7c9f6847b7dd9389537be9acb3b9dc3c6cb9fdeba87a3e4e57fc1 ]
@@ -291,7 +376,7 @@ current_engine() { echo xray; }
 info() { :; }; err() { :; }; c_grn() { :; }
 core_version() { "$1" version | head -1; }
 SH
-    sed -n '/^safe_untar() {/,/^}/p; /^cmd_install_awg() {/,/^}/p' "$SRC/proxy-unifi" >> "$_ad/install-awg.sh"
+    fn_src safe_untar _swap_core _install_core cmd_install_awg >> "$_ad/install-awg.sh"
     cat >> "$_ad/install-awg.sh" <<'SH'
 cmd_install_awg
 [ -x "$ABIN" ]
@@ -324,7 +409,7 @@ ensure_run_dir() { :; }; info() { :; }; c_grn() { :; }; systemctl() { return 3; 
 resolve_latest_tag() { echo v1; }; github_asset_digest() { echo x; }; verify_sha256() { :; }
 download_to() { echo data > "$2"; }
 SH
-        sed -n '/^_restore_update_backup() {/,/^}/p; /^cmd_geo_update() {/,/^}/p' "$SRC/proxy-unifi"
+        fn_src _restore_update_backup cmd_geo_update
         # shellcheck disable=SC2016 # expands in the child shell
         echo 'cmd_geo_update; ls -l "$BIN_DIR"/geoip.dat "$BIN_DIR"/geosite.dat | cut -c1-10'
     } > "$_gd/geo.sh"
@@ -338,7 +423,7 @@ SH
     # assets from one retained promotion backup.
     _id="$(mktemp -d)"
     mkdir -p "$_id/live" "$_id/backup"
-    for _f in proxy-unifi mkxray.py mksingbox.py mksub.py mkawg.py mkjson.py proxylib.py safeexec.py \
+    for _f in proxy-unifi mkxray.py mksingbox.py mksub.py mkawg.py mkjson.py mkfallback.py proxylib.py safeexec.py \
               xray sing-box amnezia-box geoip.dat geosite.dat; do
         printf old > "$_id/backup/$_f"; printf new > "$_id/live/$_f"
     done
@@ -349,8 +434,11 @@ PROMOTION_BACKUP='$_id/backup'
 BIN_DIR='$_id/live'
 ONBOOT_DST='$_id/on_boot.sh'
 SH
-    awk '/^restore_promotion\(\) \{/,/^}/' "$ROOT/install.sh" >> "$_id/restore.sh"
-    echo 'restore_promotion' >> "$_id/restore.sh"
+    {
+        grep '^SCRIPTS=' "$ROOT/install.sh"
+        awk '/^restore_promotion\(\) \{/,/^}/' "$ROOT/install.sh"
+        echo 'restore_promotion'
+    } >> "$_id/restore.sh"
     _install_restore=1
     if sh "$_id/restore.sh"; then
         for _f in proxy-unifi mkawg.py xray sing-box amnezia-box geoip.dat geosite.dat; do
@@ -396,9 +484,49 @@ SH
     rm -rf "$_bs"
     rm -rf "$_id"
 
+    # Before restoring older scripts, a rollback removes the kernel WireGuard
+    # path with the new ones (older scripts may not know it); a successful
+    # install leaves the running path alone.
+    _id="$(mktemp -d)"
+    mkdir -p "$_id/bin"
+    printf '#!/bin/sh\necho "cli $*" >> "%s/log"\n' "$_id" > "$_id/bin/proxy-unifi"
+    chmod 755 "$_id/bin/proxy-unifi"
+    {
+        cat <<SH
+KERNEL_INGRESS_MARKER='$_id/kernel'; PROMOTION_MARKER='$_id/promotion'
+SERVICE_STATE_MARKER='$_id/state'; BIN_DIR='$_id/bin'; LOG_FILE='$_id/log'
+SH
+        cat <<'SH'
+ACTIVE_PID=""
+log() { echo "$*" >> "$LOG_FILE"; }
+systemctl() { log "systemctl $*"; }
+restore_promotion() { log restore_promotion; }
+restore_service_state() { log restore_service_state; }
+release_install_lock() { :; }
+red() { :; }
+SH
+        awk '/^teardown_kernel_ingress\(\) \{/,/^}/; /^cleanup\(\) \{/,/^}/' "$ROOT/install.sh"
+        # shellcheck disable=SC2016 # expanded by the generated script
+        echo 'WORKDIR="$(mktemp -d)"; cleanup 1'
+    } > "$_id/cleanup.sh"
+    _rollback() {  # <markers...>: run the installer's cleanup, print its calls
+        rm -f "$_id/log" "$_id/kernel" "$_id/promotion" "$_id/state"
+        for _m in "$@"; do : > "$_id/$_m"; done
+        sh "$_id/cleanup.sh" 2>/dev/null
+        tr '\n' ';' < "$_id/log"
+    }
+    _teardown_ok=1
+    [ "$(_rollback kernel promotion state)" = "systemctl stop proxy-unifi.service;cli _ingress-down;restore_promotion;restore_service_state;" ] \
+        || _teardown_ok=0
+    [ "$(_rollback promotion state)" = "restore_promotion;restore_service_state;" ] || _teardown_ok=0
+    [ "$(_rollback kernel)" = "restore_promotion;restore_service_state;" ] || _teardown_ok=0
+    [ "$_teardown_ok" = 1 ] && ok "installer rollback removes the kernel path first" \
+        || bad "installer rollback removes the kernel path first"
+    rm -rf "$_id"
+
     _bd="$(mktemp -d)"
     mkdir -p "$_bd/archive-root/src" "$_bd/work"
-    for _f in proxy-unifi mkxray.py mksingbox.py mksub.py mkawg.py mkjson.py proxylib.py safeexec.py on_boot.sh; do
+    for _f in proxy-unifi mkxray.py mksingbox.py mksub.py mkawg.py mkjson.py mkfallback.py proxylib.py safeexec.py on_boot.sh; do
         printf 'bundle:%s\n' "$_f" > "$_bd/archive-root/src/$_f"
     done
     python3 - "$_bd/source.tgz" "$_bd/archive-root" <<'PY'
@@ -418,6 +546,7 @@ REPO_RAW='https://invalid'
 CACHEBUST=1
 SH
     {
+        grep '^SCRIPTS=' "$ROOT/install.sh"
         sed -n '/^prepare_source_bundle() {/,/^}/p' "$ROOT/install.sh"
         sed -n '/^fetch() {/,/^}/p' "$ROOT/install.sh"
         cat <<'SH'
@@ -457,26 +586,36 @@ SH
     _ud="$(mktemp -d)"
     cat > "$_ud/h.sh" <<'SH'
     SBIN=/b/sing-box; ABIN=/b/amnezia-box; XRAY=/b/xray; CONFIG=/c/config.json; POOL_DIR=/c/pool
-BIN_DIR=/b; ROOT=/r; SERVICE_FILE="$WORK/unit"
+BIN_DIR=/b; ROOT=/r; SERVICE_FILE="$WORK/unit"; INGRESS_OVERLAY=/run/x/ingress.json
 current_engine() { echo "$ENG"; }
+ingress_wanted() { [ "${KERNEL:-0}" = 1 ]; }
 prepare_service_permissions() { :; }
 systemctl() { :; }
 atomic_write() { cat > "$1"; }
+cpu_count() { echo "${NCPU:-4}"; }
 SH
-    awk '/^write_service\(\) \{/,/^}/' "$SRC/proxy-unifi" >> "$_ud/h.sh"
-    echo 'write_service' >> "$_ud/h.sh"
+    {
+        sed -n '/^CORE_GO[A-Z]*=/p' "$SRC/proxy-unifi"
+        fn_src core_gomaxprocs
+        awk '/^write_service\(\) \{/,/^}/' "$SRC/proxy-unifi"
+        echo 'write_service'
+    } >> "$_ud/h.sh"
+    # Every start first removes a kernel ingress left by an Xray core.
+    _pre_down='ExecStartPre=-+/b/proxy-unifi _ingress-down'
     _fw_ok=1
     ENG=singbox  WORK="$_ud" sh "$_ud/h.sh" 2>/dev/null
-    grep -q '^ExecStartPre=+/b/proxy-unifi _fw-lock$'  "$_ud/unit" || _fw_ok=0
+    [ "$(grep '^ExecStartPre=' "$_ud/unit")" = "$_pre_down
+ExecStartPre=+/b/proxy-unifi _fw-lock" ] || _fw_ok=0
     grep -q '^ExecStopPost=-+/b/proxy-unifi _fw-unlock$' "$_ud/unit" || _fw_ok=0
     # sing-box 1.14 exits at start unless it can read interfaces and routes.
     grep -q '^RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK$' "$_ud/unit" || _fw_ok=0
     ENG=awg      WORK="$_ud" sh "$_ud/h.sh" 2>/dev/null
     grep -q '^ExecStart=/b/amnezia-box run -c /c/config.json$' "$_ud/unit" || _fw_ok=0
-    grep -q '^ExecStartPre=+/b/proxy-unifi _fw-lock$' "$_ud/unit" || _fw_ok=0
+    [ "$(grep '^ExecStartPre=' "$_ud/unit")" = "$_pre_down
+ExecStartPre=+/b/proxy-unifi _fw-lock" ] || _fw_ok=0
     grep -q '^ExecStopPost=-+/b/proxy-unifi _fw-unlock$' "$_ud/unit" || _fw_ok=0
     ENG=xray     WORK="$_ud" sh "$_ud/h.sh" 2>/dev/null
-    grep -q '^ExecStartPre=-+/b/proxy-unifi _fw-unlock$' "$_ud/unit" || _fw_ok=0
+    [ "$(grep '^ExecStartPre=' "$_ud/unit")" = "$_pre_down" ] || _fw_ok=0
     grep -q '_fw-lock' "$_ud/unit" && _fw_ok=0          # xray must NOT lock a port
     [ "$_fw_ok" = 1 ] && ok "singbox/AWG WG port firewalled (unit)" || bad "singbox/AWG WG port firewalled (unit)"
     # A failed start says what the health check saw.
@@ -484,25 +623,73 @@ SH
         cat <<'SH'
 set -eu; SERVICE_NAME=proxy-unifi; WG_PORT=51821
 systemctl() { printf 'MainPID=42\nActiveState=active\n'; }
+ingress_active() { return 1; }
 ss() { echo 'UNCONN 0  0   0.0.0.0:51821  0.0.0.0:*  users:(("sing-box",pid=42,fd=8))'; }
 SH
-        sed -n '/^health_why() {/,/^}/p' "$SRC/proxy-unifi"
+        fn_src health_why
         echo 'health_why'
     } > "$_ud/why.sh"
-    [ "$(sh "$_ud/why.sh")" = 'MainPID=42 ActiveState=active UDP 51821: UNCONN 0 0 0.0.0.0:51821 0.0.0.0:* users:(("sing-box",pid=42,fd=8))' ] \
+    [ "$(sh "$_ud/why.sh")" = 'MainPID=42 ActiveState=active UDP 51821: UNCONN 0 0 0.0.0.0:51821 0.0.0.0:* users:(("sing-box",pid=42,fd=8)); kernel ingress off' ] \
         && ok "a failed start reports what the health check saw" \
         || bad "a failed start reports what the health check saw (got: $(sh "$_ud/why.sh" 2>&1))"
     # A test core whose config the generator refused says why.
     {
         printf '_cfg=%s\n' "$_ud/ping.json"
         echo 'err() { echo "error: $*"; }; _ping_cleanup() { :; }'
-        sed -n '/^_probe_fail() {/,/^}/p' "$SRC/proxy-unifi"
+        fn_src _probe_fail
         echo '_probe_fail "could not build test config"'
     } > "$_ud/pf.sh"
     printf 'mksingbox: error: unsupported cipher\n' > "$_ud/ping.json.err"
     [ "$(sh "$_ud/pf.sh")" = "error: could not build test config (unsupported cipher)" ] \
         && ok "a refused test config names the generator's reason" \
         || bad "a refused test config names the generator's reason (got: $(sh "$_ud/pf.sh" 2>&1))"
+    # Kernel ingress: built before the core, loaded last, torn down after it;
+    # only then may the core bind transparent sockets.
+    _ki_ok=1
+    grep -q '^ExecStart=/b/xray run -config /c/config.json$' "$_ud/unit" || _ki_ok=0
+    grep -q '^CapabilityBoundingSet=$' "$_ud/unit" || _ki_ok=0
+    grep -q '^AmbientCapabilities=$' "$_ud/unit" || _ki_ok=0
+    ENG=xraypool WORK="$_ud" sh "$_ud/h.sh" 2>/dev/null
+    grep -q '^ExecStart=/b/xray run -confdir /c/pool$' "$_ud/unit" || _ki_ok=0
+    KERNEL=1 ENG=xray WORK="$_ud" sh "$_ud/h.sh" 2>/dev/null
+    [ "$(grep '^ExecStartPre=' "$_ud/unit")" = 'ExecStartPre=+/b/proxy-unifi _ingress-up' ] || _ki_ok=0
+    grep -q '^ExecStopPost=-+/b/proxy-unifi _ingress-down$' "$_ud/unit" || _ki_ok=0
+    grep -q '^ExecStart=/b/xray run -config /c/config.json -config /run/x/ingress.json$' "$_ud/unit" || _ki_ok=0
+    grep -q '^CapabilityBoundingSet=CAP_NET_RAW CAP_NET_BIND_SERVICE$' "$_ud/unit" || _ki_ok=0
+    grep -q '^AmbientCapabilities=CAP_NET_RAW CAP_NET_BIND_SERVICE$' "$_ud/unit" || _ki_ok=0
+    grep -q '^NoNewPrivileges=true$' "$_ud/unit" || _ki_ok=0
+    KERNEL=1 ENG=xraypool WORK="$_ud" sh "$_ud/h.sh" 2>/dev/null
+    grep -q '^ExecStart=/b/xray run -config /c/pool/01-provider.json -config /c/pool/99-overlay.json -config /run/x/ingress.json$' "$_ud/unit" || _ki_ok=0
+    # sing-box runs the config the hook writes, behind its port guard as before.
+    KERNEL=1 ENG=singbox WORK="$_ud" sh "$_ud/h.sh" 2>/dev/null
+    [ "$(grep '^ExecStartPre=' "$_ud/unit")" = 'ExecStartPre=+/b/proxy-unifi _ingress-up
+ExecStartPre=+/b/proxy-unifi _fw-lock' ] || _ki_ok=0
+    [ "$(grep '^ExecStopPost=' "$_ud/unit")" = 'ExecStopPost=-+/b/proxy-unifi _ingress-down
+ExecStopPost=-+/b/proxy-unifi _fw-unlock' ] || _ki_ok=0
+    grep -q '^ExecStart=/b/sing-box run -c /run/x/ingress.json$' "$_ud/unit" || _ki_ok=0
+    grep -q '^ConditionPathExists=/c/config.json$' "$_ud/unit" || _ki_ok=0
+    grep -q '^AmbientCapabilities=CAP_NET_RAW CAP_NET_BIND_SERVICE$' "$_ud/unit" || _ki_ok=0
+    [ "$_ki_ok" = 1 ] && ok "kernel WireGuard ingress wired into the unit" \
+        || bad "kernel WireGuard ingress wired into the unit"
+    # The core's parallelism comes from GOMAXPROCS (no quota, default weight in
+    # its own cgroup), and its Go heap stays below the unit's memory ceiling.
+    _cpu_ok=1
+    grep -q '^CPUQuota=' "$_ud/unit" && _cpu_ok=0
+    grep -q '^CPUWeight=' "$_ud/unit" && _cpu_ok=0
+    grep -q '^Environment=GOGC=' "$_ud/unit" && _cpu_ok=0
+    grep -q '^CPUAccounting=yes$' "$_ud/unit" || _cpu_ok=0
+    grep -q '^Environment=GOMAXPROCS=3$' "$_ud/unit" || _cpu_ok=0
+    grep -q '^MemoryMax=512M$' "$_ud/unit" || _cpu_ok=0
+    grep -q '^Environment=GOMEMLIMIT=384MiB$' "$_ud/unit" || _cpu_ok=0
+    # shellcheck disable=SC2016 # $NCPU and $c expand in the generated script
+    {
+        echo 'cpu_count() { echo "$NCPU"; }'
+        fn_src core_gomaxprocs
+        echo 'for c in 1:1 2:2 3:2 4:3 8:7; do [ "$(NCPU=${c%:*} core_gomaxprocs)" = "${c#*:}" ] || exit 1; done'
+    } > "$_ud/procs.sh"
+    sh "$_ud/procs.sh" || _cpu_ok=0
+    [ "$_cpu_ok" = 1 ] && ok "service unit sizes Go threads to leave a CPU free" \
+        || bad "service unit sizes Go threads to leave a CPU free"
     rm -rf "$_ud"
 
     # Exercise firewall ownership and IPv6 fail-closed behavior against a stateful
@@ -511,8 +698,7 @@ SH
     # An ordered iptables model: INPUT keeps rule order, the guard chain keeps
     # its ports, -S prints rules the way iptables does, and every flush is logged.
     cat > "$_fd/fw.sh" <<'SH'
-set -u                                   # as in production: an unset name fails
-FW_CHAIN=PROXY_UNIFI_WG; WG_PORT=51821; D="$WORK"; FAIL6=0; FAILADD=0
+FW_CHAIN=PROXY_UNIFI_WG; INGRESS_IN_CHAIN=PROXY_UNIFI_IN; WG_PORT=51821; D="$WORK"; FAIL6=0; FAILADD=0
 load_settings() { :; }; err() { :; }; have() { command -v "$1" >/dev/null 2>&1; }
 _port_of() { printf '%s\n' "$*" | sed -n 's/.*--dport \([0-9]*\).*/\1/p'; }
 mock_iptables() {
@@ -551,12 +737,14 @@ rm -f "$D/v4.log"; fw_lock || exit 1; [ ! -e "$D/v4.log" ] || exit 1
 # A repair that cannot add the rule keeps the rule already there.
 FAILADD=1; fw_lock; FAILADD=0; fw_is_locked 51821 || exit 1
 # An ACCEPT placed before the guard bypasses it: not reported as locked, and
-# fw_lock puts the guard back in front.
+# fw_lock puts the guard back in front (only the kernel ingress chain may precede it).
 { echo ACCEPT_WG; cat "$D/v4.input"; } > "$D/v4.n"; mv "$D/v4.n" "$D/v4.input"
 if fw_is_locked 51821; then exit 1; fi
 fw_lock && fw_is_locked 51821 || exit 1
 # The old jump stays: deleting it by position could hit a rule UniFi inserted meanwhile.
 [ "$(head -n 1 "$D/v4.input")" = PROXY_UNIFI_WG ] && [ "$(grep -c '^PROXY_UNIFI_WG$' "$D/v4.input")" = 2 ] || exit 1
+{ echo PROXY_UNIFI_IN; cat "$D/v4.input"; } > "$D/v4.n"; mv "$D/v4.n" "$D/v4.input"
+fw_is_locked 51821 || exit 1
 # A new port: its rule is in place before the old one goes.
 WG_PORT=51822; fw_lock && fw_is_locked 51822 || exit 1
 [ "$(cat "$D/v4.chain")" = 51822 ] || exit 1
@@ -579,24 +767,255 @@ SH
     fi
     rm -rf "$_fd"
 
+    # Kernel ingress only for Xray and sing-box cores on loopback with single IPv4 tunnel
+    # addresses and the tools present.
+    _kd="$(mktemp -d)"
+    {
+        cat <<'SH'
+have() { case "$1" in ip|wg|iptables) [ "${NO_TOOLS:-0}" = 0 ] ;; *) command -v "$1" >/dev/null 2>&1 ;; esac; }
+current_engine() { echo "$ENG"; }
+SH
+        fn_src _ingress_ipv4 ingress_supported ingress_configured ingress_wanted
+        cat <<'SH'
+for good in 10.7.0.1/32 10.7.0.1 192.168.1.255; do _ingress_ipv4 "$good" >/dev/null || exit 1; done
+[ "$(_ingress_ipv4 10.7.0.1/32)" = 10.7.0.1 ] || exit 1
+for bad in "" 10.7.0.1/24 10.7.0 10.7.0.1.5 10.7.0.256 fd00::1 10.7.0.1,10.7.0.2 .1.2.3 1..2.3; do
+    if _ingress_ipv4 "$bad" >/dev/null; then echo "accepted '$bad'"; exit 1; fi
+done
+INGRESS=kernel; WG_LISTEN=127.0.0.1; XRAY_ADDR=10.7.0.1/32; UNIFI_ADDR=10.7.0.2/32
+for ENG in xray xraypool singbox; do ingress_wanted || exit 1; done
+ENG=awg; if ingress_wanted; then exit 1; fi
+ENG=xray
+if INGRESS=userspace ingress_wanted; then exit 1; fi
+if WG_LISTEN=0.0.0.0 ingress_wanted; then exit 1; fi
+if XRAY_ADDR=10.7.0.1/32,fd00::1/128 ingress_wanted; then exit 1; fi
+if NO_TOOLS=1 ingress_wanted; then exit 1; fi
+exit 0
+SH
+    } > "$_kd/decide.sh"
+    if sh "$_kd/decide.sh"; then ok "kernel ingress only where it applies"
+    else bad "kernel ingress only where it applies"; fi
+
+    # The kernel overlay follows Xray's merge of the loaded configs and keeps
+    # the private-target block Xray gives WireGuard inbounds on direct routes.
+    {
+        echo 'py() { python3 "$@"; }'
+        echo 'INGRESS_HOST_IP=169.254.77.1; INGRESS_PORT=41820'
+        fn_src ingress_overlay_for
+    } > "$_kd/overlay.sh"
+    if python3 - "$_kd" <<'PY'
+import json, os, subprocess, sys
+work = sys.argv[1]
+wg = {"tag": "in", "protocol": "wireguard", "sniffing": {"enabled": True, "routeOnly": True}}
+def overlay(*configs):
+    paths = []
+    for number, config in enumerate(configs):
+        paths.append(os.path.join(work, "c%d.json" % number))
+        json.dump(config, open(paths[-1], "w"))
+    run = subprocess.run(["sh", "-c", '. "$0/overlay.sh"; ingress_overlay_for "$@"', work] + paths,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+    return json.loads(run.stdout) if run.returncode == 0 else None
+allow = {"action": "allow", "ip": ["10.1.1.1/32"]}
+result = overlay({"inbounds": [wg], "outbounds": [
+    {"tag": "proxy", "protocol": "vless"},
+    {"tag": "direct", "protocol": "freedom", "settings": {"finalRules": [allow]}},
+    {"tag": "alias", "protocol": "direct"}, {"tag": "block", "protocol": "blackhole"}]})
+inbound, = result["inbounds"]
+assert (inbound["tag"], inbound["protocol"], inbound["port"]) == ("in", "dokodemo-door", 41820)
+assert inbound["sniffing"] == wg["sniffing"]
+direct, alias = result["outbounds"]
+assert direct["tag"] == "direct" and direct["settings"]["finalRules"][0] == allow
+assert direct["settings"]["finalRules"][1]["action"] == "block"
+assert {"10.0.0.0/8", "127.0.0.0/8", "192.168.0.0/16"} <= set(direct["settings"]["finalRules"][1]["ip"])
+assert alias["tag"] == "alias" and alias["settings"]["finalRules"][0]["action"] == "block"
+# Nothing to guard: no outbounds in the overlay.
+assert "outbounds" not in overlay({"inbounds": [wg], "outbounds": [{"tag": "p", "protocol": "vless"}]})
+# A lone untagged direct outbound is replaced in place; beside another
+# untagged outbound it cannot be, so kernel mode is refused.
+assert overlay({"inbounds": [wg], "outbounds": [{"protocol": "freedom"}, {"tag": "p", "protocol": "vless"}]})
+assert overlay({"inbounds": [wg], "outbounds": [{"protocol": "freedom"}, {"protocol": "blackhole"}]}) is None
+# Later configs replace by tag, as Xray merges them.
+socks = {"tag": "in", "protocol": "socks"}
+assert overlay({"inbounds": [socks]}, {"inbounds": [wg]})["inbounds"][0]["tag"] == "in"
+assert overlay({"inbounds": [wg]}, {"inbounds": [socks]}) is None
+assert overlay({"inbounds": [wg, dict(wg, tag="other")]}) is None
+PY
+    then ok "kernel overlay keeps Xray's private-target guard"
+    else bad "kernel overlay keeps Xray's private-target guard"; fi
+
+    # Health: in kernel mode the kernel holds the WireGuard port and the core
+    # must own the transparent listener; otherwise the core owns the port.
+    {
+        cat <<'SH'
+WG_PORT=51821; INGRESS_PORT=41820; INGRESS_ACTIVE="$WORK/active"; SERVICE_NAME=proxy-unifi
+have() { return 0; }
+systemctl() { printf 'ActiveState=active\nMainPID=%s\n' "$$"; }
+ss() {
+    echo 'State Recv-Q Send-Q Local Address:Port Peer Address:Port Process'
+    case "$1" in
+        -lun|-lunp) [ -z "${UDP:-}" ] || echo "UNCONN 0 0 0.0.0.0:51821 0.0.0.0:* $UDP" ;;
+        -ltn|-ltnp) [ -z "${TCP:-}" ] || echo "LISTEN 0 4096 169.254.77.1:41820 0.0.0.0:* $TCP" ;;
+    esac
+}
+SH
+        fn_src ingress_active _socket_listening socket_listening tcp_socket_listening \
+            socket_owned_by_pid service_healthy
+        cat <<'SH'
+own="users:((\"xray\",pid=$$,fd=3))"; other='users:(("xray",pid=1,fd=3))'
+UDP="$own" service_healthy || exit 1
+if UDP="$other" service_healthy; then exit 1; fi
+if UDP=" " TCP="$own" service_healthy; then exit 1; fi
+: > "$INGRESS_ACTIVE"
+UDP=" " TCP="$own" service_healthy || exit 1
+if UDP=" " TCP="$other" service_healthy; then exit 1; fi
+if TCP="$own" service_healthy; then exit 1; fi
+exit 0
+SH
+    } > "$_kd/health.sh"
+    if WORK="$_kd" sh "$_kd/health.sh"; then ok "health check follows the ingress mode"
+    else bad "health check follows the ingress mode"; fi
+    rm -f "$_kd/active"
+
+    # A profile the kernel path cannot take is still imported (with a warning);
+    # the service then runs it on the core's own WireGuard.
+    {
+        cat <<'SH'
+ETC_DIR="$WORK"; SERVICE_GROUP="$(id -gn)"; XRAY=/x; SBIN=/s
+chown() { :; }   # the CLI hands the overlay to root; CI does not run as root
+ingress_configured() { return 0; }
+ingress_overlay_for() { [ "${OVERLAY:-1}" = 1 ] || { echo "no tagged inbound" >&2; return 1; }; echo '{}'; }
+ingress_singbox_for() { echo '{}'; }
+validate_as_service() { [ "${LOADS:-1}" = 1 ] && [ "$1" = "${CORE:-/x}" ]; }
+fatal() { echo "fatal $*"; exit 9; }
+c_ylw() { echo "$*"; }
+SH
+        fn_src validate_ingress_overlay
+        cat <<'SH'
+[ -z "$(validate_ingress_overlay xray a.json b.json)" ] || exit 1
+_out="$(OVERLAY=0 validate_ingress_overlay xray a.json)" || exit 1
+case "$_out" in *"(no tagged inbound)"*"core's own WireGuard"*) : ;; *) exit 1 ;; esac
+_out="$(LOADS=0 validate_ingress_overlay xray a.json)" || exit 1
+case "$_out" in *"(xray rejected the kernel-mode overlay)"*) : ;; *) exit 1 ;; esac
+[ -z "$(CORE=/s validate_ingress_overlay singbox a.json)" ] || exit 1
+_out="$(CORE=/s LOADS=0 validate_ingress_overlay singbox a.json)" || exit 1
+case "$_out" in *"(sing-box rejected the kernel-mode config)"*) : ;; *) exit 1 ;; esac
+for _left in "$WORK"/.ingress.*; do [ ! -e "$_left" ] || exit 1; done   # no temp overlay left
+SH
+    } > "$_kd/validate.sh"
+    if WORK="$_kd" sh "$_kd/validate.sh"; then ok "an unsuitable profile is imported with a warning"
+    else bad "an unsuitable profile is imported with a warning"; fi
+
     # AmneziaWG profiles open in nano, or in vi where the gateway has no nano.
-    _ed="$(mktemp -d)"
     {
         cat <<'SH'
 have() { case "$1" in nano) [ "$NANO" = 1 ] ;; vi) [ "$VI" = 1 ] ;; *) return 1 ;; esac; }
 fatal() { echo "fatal $*"; exit 9; }
 SH
-        sed -n '/^awg_editor() {/,/^}/p' "$SRC/proxy-unifi"
+        fn_src awg_editor
         cat <<'SH'
 NANO=1 VI=1; awg_editor create; [ "$AWG_EDITOR" = nano ] && [ "$AWG_SAVE" = "press Ctrl+X, Y, Enter" ] || exit 1
 NANO=0; awg_editor edit; [ "$AWG_EDITOR" = vi ] || exit 1
 case "$AWG_SAVE" in *":wq"*) : ;; *) exit 1 ;; esac
 VI=0; [ "$(awg_editor edit)" = "fatal an editor (nano or vi) is required to edit AmneziaWG profiles" ] || exit 1
 SH
-    } > "$_ed/editor.sh"
-    if sh "$_ed/editor.sh"; then ok "AmneziaWG profiles open in nano, else vi"
+    } > "$_kd/editor.sh"
+    if sh "$_kd/editor.sh"; then ok "AmneziaWG profiles open in nano, else vi"
     else bad "AmneziaWG profiles open in nano, else vi"; fi
-    rm -rf "$_ed"
+
+    # A core that fails its health check on the kernel path is restarted once on
+    # the core's own WireGuard; if that fails too, the next start tries the kernel again.
+    {
+        cat <<'SH'
+CONFIG="$WORK/config.json"; POOL_DIR="$WORK/pool"; SERVICE_NAME=proxy-unifi
+INGRESS_RUN="$WORK/run"; INGRESS_FAILS="$WORK/run/failures"
+log() { echo "$*" >> "$WORK/calls"; }
+systemctl() { log "$1"; }
+sleep() { :; }
+c_ylw() { log warn; }
+ingress_wanted() { [ "${WANTED:-1}" = 1 ]; }
+service_healthy() {
+    if [ -e "$INGRESS_FAILS" ]; then [ "${USERSPACE:-1}" = 1 ]; else [ "${KERNEL:-1}" = 1 ]; fi
+}
+SH
+        fn_src ingress_retry restart_service _restart_healthy
+        cat <<'SH'
+: > "$CONFIG"; mkdir -p "$INGRESS_RUN"
+calls() { rm -f "$WORK/calls"; restart_service; printf 'rc=%s ' "$?"; tr '\n' ' ' < "$WORK/calls"; }
+[ "$(calls)" = "rc=0 restart " ] || exit 1
+[ ! -e "$INGRESS_FAILS" ] || exit 1
+[ "$(KERNEL=0 calls)" = "rc=0 restart restart warn " ] || exit 1
+[ "$(cat "$INGRESS_FAILS")" = 3 ] || exit 1
+[ "$(KERNEL=0 USERSPACE=0 calls)" = "rc=1 restart restart " ] || exit 1
+[ ! -e "$INGRESS_FAILS" ] || exit 1
+[ "$(WANTED=0 KERNEL=0 calls)" = "rc=1 restart " ] || exit 1
+SH
+    } > "$_kd/restart.sh"
+    if WORK="$_kd" sh "$_kd/restart.sh"; then ok "a kernel path that fails its health check falls back"
+    else bad "a kernel path that fails its health check falls back"; fi
+
+    # The guard timer leaves a starting or stopping unit to its own hooks,
+    # repairs the kernel path while the core runs, and removes it after.
+    {
+        cat <<'SH'
+SERVICE_NAME=proxy-unifi; INGRESS_ACTIVE="$WORK/active"; INGRESS_FAILS="$WORK/fails"
+log() { echo "$*" >> "$WORK/calls"; }
+systemctl() { case "$1" in show) echo "ActiveState=$STATE" ;; restart) log restart ;; esac; }
+ip() { [ "${LINKS:-1}" = 1 ]; }
+current_engine() { echo "$ENG"; }
+fw_lock() { log fw_lock; }
+fw_unlock() { log fw_unlock; }
+ingress_down() { log ingress_down; rm -f "$INGRESS_ACTIVE"; }
+service_healthy() { [ "${HEALTHY:-1}" = 1 ]; }
+_ingress_count_failure() { log count_failure; }
+_ingress_rules_ok() { log rules_ok; [ "${RULES_OK:-1}" = 1 ]; }
+_ingress_rules_add() { log rules_add; }
+SH
+        fn_src ingress_active _unit_state fw_reconcile
+        cat <<'SH'
+calls() { rm -f "$WORK/calls"; fw_reconcile; { tr '\n' ' ' < "$WORK/calls"; } 2>/dev/null; }
+ENG=xray
+[ "$(STATE=activating calls)" = "" ] || exit 1
+[ "$(STATE=deactivating calls)" = "" ] || exit 1
+[ "$(STATE=active calls)" = "fw_unlock " ] || exit 1
+: > "$INGRESS_ACTIVE"
+[ "$(STATE=activating calls)" = "" ] || exit 1
+echo 2 > "$INGRESS_FAILS"
+[ "$(STATE=active HEALTHY=0 calls)" = "fw_lock rules_ok " ] || exit 1
+[ -f "$INGRESS_FAILS" ] || exit 1      # not healthy: the failures still count
+[ "$(STATE=active calls)" = "fw_lock rules_ok " ] || exit 1
+[ ! -e "$INGRESS_FAILS" ] || exit 1    # seen healthy: the count starts over
+[ "$(STATE=active RULES_OK=0 calls)" = "fw_lock rules_ok rules_add " ] || exit 1
+[ "$(STATE=active LINKS=0 calls)" = "fw_lock count_failure restart " ] || exit 1
+[ "$(STATE= calls)" = "" ] || exit 1   # systemd did not answer: change nothing
+[ -f "$INGRESS_ACTIVE" ] || exit 1
+[ "$(STATE=failed calls)" = "ingress_down fw_unlock " ] || exit 1
+ENG=singbox
+[ "$(STATE=active calls)" = "fw_lock " ] || exit 1
+[ "$(STATE=inactive calls)" = "fw_unlock " ] || exit 1
+SH
+    } > "$_kd/reconcile.sh"
+    if WORK="$_kd" sh "$_kd/reconcile.sh"; then ok "guard reconciles by unit state"
+    else bad "guard reconciles by unit state"; fi
+
+    # bench line 3 finds the UniFi client by the peer key it dials.
+    {
+        cat <<'SH'
+WG_DIR="$WORK"
+have() { return 0; }
+SH
+        fn_src unifi_client_if
+        cat <<'SH'
+echo 'OURKEY=' > "$WORK/wg_public.key"
+wg() { printf 'wgsrv1\tROAD=\nwgclt1\tOTHER=\nwgclt2\tOURKEY=\n'; }
+[ "$(unifi_client_if)" = wgclt2 ] || exit 1
+wg() { printf 'wgclt1\tOTHER=\n'; }
+[ -z "$(unifi_client_if)" ] || exit 1
+SH
+    } > "$_kd/client.sh"
+    if WORK="$_kd" sh "$_kd/client.sh"; then ok "bench finds the UniFi client interface"
+    else bad "bench finds the UniFi client interface"; fi
+    rm -rf "$_kd"
+
     if [ -n "$_sc_log" ]; then
         if wait "$_sc_pid"; then ok "shellcheck"
         else bad "shellcheck"; cat "$_sc_log"; fi
@@ -635,17 +1054,41 @@ PY
 
 parser_tests() {
     echo "== parsers =="
+    if _routing_test="$(python3 "$ROOT/tests/test_profile_routing.py" 2>&1)"; then
+        ok "provider routing preserves unrestricted inbound selectors"
+    else
+        bad "provider routing preserves unrestricted inbound selectors"
+        printf '%s\n' "$_routing_test"
+    fi
+    if _context_test="$(python3 "$ROOT/tests/test_profile_context.py" 2>&1)"; then
+        ok "provider routing rejects unreproducible entry-context selectors"
+    else
+        bad "provider routing rejects unreproducible entry-context selectors"
+        printf '%s\n' "$_context_test"
+    fi
+    if _webhook_test="$(python3 "$ROOT/tests/test_profile_webhooks.py" 2>&1)"; then
+        ok "provider routing cannot enable connection metadata webhooks"
+    else
+        bad "provider routing cannot enable connection metadata webhooks"
+        printf '%s\n' "$_webhook_test"
+    fi
     if _options_test="$(python3 "$ROOT/tests/test_share_link_options.py" 2>&1)"; then
         ok "share-link options map to what the cores support"
     else
         bad "share-link options map to what the cores support"
         printf '%s\n' "$_options_test"
     fi
-    if _menu_guard_test="$(python3 "$ROOT/tests/test_menu_guards.py" 2>&1)"; then
-        ok "menu answers apply to what was shown and menu scratch is cleaned up"
+    if _hosts_test="$(python3 "$ROOT/tests/test_subscription_hosts.py" 2>&1)"; then
+        ok "subscription destination policy uses activation host normalization"
     else
-        bad "menu answers apply to what was shown and menu scratch is cleaned up"
-        printf '%s\n' "$_menu_guard_test"
+        bad "subscription destination policy uses activation host normalization"
+        printf '%s\n' "$_hosts_test"
+    fi
+    if _plugin_test="$(python3 "$ROOT/tests/test_plugin_options.py" 2>&1)"; then
+        ok "SIP003 plugin options retain their URI-encoded path bytes"
+    else
+        bad "SIP003 plugin options retain their URI-encoded path bytes"
+        printf '%s\n' "$_plugin_test"
     fi
     KEY=cvttX9u3nd7XD16gF4LJ09KjFZ0ZN4x9nk2TQePX5jk
     VM="vmess://$(printf '{"add":"h","port":443,"id":"b831381d-6324-4d53-ad4f-8cda48b30811","net":"ws","tls":"tls","host":"h","path":"/w"}' | base64 | tr -d '\n')"
@@ -747,10 +1190,10 @@ def link(method,password,query=""):
 k16,k32=key(16),key(32)
 standard=link("2022-blake3-aes-128-gcm",k16)
 compat=link("2022-blake3-aes-128-gcm",k32)
-assert mkxray.ss_engine(standard)=="singbox"
-assert mkxray.ss_engine(compat)=="xray"
-assert mkxray.ss_engine(link("aes-256-gcm","password"))=="xray"
-assert mkxray.ss_engine(link("aes-256-gcm","password","?plugin=obfs-local"))=="singbox"
+assert mkxray.ss_info(standard)[0]=="singbox"
+assert mkxray.ss_info(compat)[0]=="xray"
+assert mkxray.ss_info(link("aes-256-gcm","password"))[0]=="xray"
+assert mkxray.ss_info(link("aes-256-gcm","password","?plugin=obfs-local"))[0]=="singbox"
 out,_,_=mksingbox.parse_ss(standard)
 assert out["method"]=="2022-blake3-aes-128-gcm" and "multiplex" not in out
 assert out["password"]==k16
@@ -1015,8 +1458,9 @@ ss_private = "ss://" + base64.b64encode(b"aes-256-gcm:pw@192.168.1.3:8388").deco
 assert mksub.node_from_link(vm_private)["recognized"] is False
 assert mksub.node_from_link(ss_private)["recognized"] is False
 # Historical numeric IPv4 spellings must not bypass the shared non-public-target guard.
-for host in ("2130706433", "0x7f000001", "0177.0.0.1", "127.1"):
+for host in ("2130706433", "0x7f000001", "0177.0.0.1", "127.1", "0x7f.1", "127.0.1", "017700000001", "10.0x10.1"):
     assert mksub.node_from_link("vless://u@%s:443#x" % host)["recognized"] is False, host
+assert mksub.node_from_link("vless://u@134744072:443#x")["recognized"] is True   # 8.8.8.8
 # Xray Trojan/SS profile shapes use settings.servers and must classify correctly
 for proto in ("trojan", "shadowsocks"):
     shape={"inbounds":[{"protocol":"socks","settings":{}}],"outbounds":[{"protocol":proto,"tag":"proxy","settings":{"servers":[{"address":"public.example","port":443}]}}]}
@@ -1041,7 +1485,7 @@ import socket
 g = socket.getaddrinfo
 socket.getaddrinfo = lambda *a, **k: [(2,1,6,"",("100.64.0.1",443))]
 try:
-    mksub._public_ips("x"); raise AssertionError("CGNAT allowed")
+    mksub._public_ips("x", __import__("time").monotonic() + 5); raise AssertionError("CGNAT allowed")
 except SystemExit:
     pass
 finally:
@@ -1062,6 +1506,302 @@ for bad_header in ("bad\r\nX: y", "emoji-\U0001f600", "\u043a\u0438\u0440\u0438\
         pass
 PY
 
+    # Several subscriptions: the provider's title names one, a stored selection
+    # finds its node again after a refresh, a node can be extracted by id, node
+    # lists show fallback pool priorities, and one line summarizes each folder.
+    py_case "mksub: title, matcher, extract by id, pool marks, summary" "$SRC" <<'PY'
+import base64, contextlib, io, json, os, sys, tempfile
+sys.path.insert(0, sys.argv[1])
+import mksub
+links = "\n".join([
+    "vless://b831381d-6324-4d53-ad4f-8cda48b30811@a.example.com:443?security=tls&type=tcp#DE",
+    "trojan://secret@b.example.com:443?security=tls#NL"]).encode()
+title = "base64:" + base64.b64encode("Провайдер A".encode()).decode()
+cat = mksub.process_body(links, {"profile-title": title})
+assert cat["meta"]["title"] == "Провайдер A", cat["meta"]
+assert mksub.process_body(links, {"profile-title": "Plain"})["meta"]["title"] == "Plain"
+de, nl = cat["nodes"]
+assert mksub.match_node(cat, mksub._selection_meta(nl))[0]["id"] == nl["id"]
+moved = dict(mksub._selection_meta(de), id="0" * 64)
+assert mksub.match_node(cat, moved)[0]["id"] == de["id"]
+assert mksub.match_node(cat, dict(moved, label="gone", server="x:1")) is None
+with tempfile.TemporaryDirectory() as tmp:
+    sub = os.path.join(tmp, "1"); os.makedirs(sub)
+    path = os.path.join(sub, "catalog.json"); json.dump(cat, open(path, "w"))
+    meta, payload = os.path.join(tmp, "m"), os.path.join(tmp, "p")
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        mksub.cmd_extract(type("A", (), dict(file=path, index=0, id=nl["id"],
+                                              meta_file=meta, payload_file=payload))())
+    assert out.getvalue().split("\t")[0] == nl["id"] and open(payload).read().startswith("trojan://")
+    pool = os.path.join(tmp, "fallback.json")
+    json.dump({"schema": 1, "nodes": [
+        {"sub": "2", "meta": mksub._selection_meta(de), "missing": False},
+        {"sub": "1", "meta": mksub._selection_meta(nl), "missing": False}]}, open(pool, "w"))
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        mksub.cmd_render(type("A", (), dict(file=path, selected=de["id"], pool=pool, sub="1"))())
+    rows = out.getvalue().splitlines()
+    assert rows[0].startswith("  1. [*]    "), rows               # DE: active; its pool entry is sub 2's
+    assert rows[1].startswith("  2. [ ]  2 "), rows               # NL: pool priority 2
+    open(os.path.join(sub, "url.txt"), "w").write("https://x.example/s")
+    open(os.path.join(sub, "name"), "w").write("Provider A")
+    open(os.path.join(sub, "status"), "w").write("fail 1760000000 timeout")
+    os.makedirs(os.path.join(tmp, "7"))                            # no url.txt: not a subscription
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        mksub.cmd_subs(type("A", (), dict(dir=tmp))())
+    lines = out.getvalue().splitlines()
+    assert len(lines) == 1 and lines[0].startswith("1\t"), lines
+    assert "Provider A" in lines[0] and "2 nodes" in lines[0] and "refresh failed" in lines[0], lines
+PY
+
+    # The fallback pool: ordered subscription nodes, no duplicates or unsupported
+    # ones, refresh re-matching that marks vanished nodes missing, mode 600.
+    py_case "mkfallback: pool add/order/remove/rematch/drop" "$SRC" <<'PY'
+import json, os, subprocess, sys, tempfile
+src = sys.argv[1]; sys.path.insert(0, src)
+import mksub
+def cli(*args):
+    return subprocess.run([sys.executable, os.path.join(src, "mkfallback.py")] + list(args),
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+links = "\n".join(["vless://b831381d-6324-4d53-ad4f-8cda48b30811@a.example.com:443?security=tls&type=tcp#DE",
+                   "trojan://secret@b.example.com:443?security=tls#NL",
+                   "vless://b831381d-6324-4d53-ad4f-8cda48b30811@0.0.0.0:443?security=tls&type=tcp#bad"]).encode()
+with tempfile.TemporaryDirectory() as tmp:
+    catf, pool = os.path.join(tmp, "catalog.json"), os.path.join(tmp, "fallback.json")
+    cat = mksub.process_body(links); json.dump(cat, open(catf, "w"))
+    assert cli("add", "--pool", pool, "--sub", "1", "--catalog", catf, "--index", "2").returncode == 0
+    r = cli("add", "--pool", pool, "--sub", "1", "--catalog", catf, "--index", "1", "--position", "1")
+    assert r.returncode == 0, r.stderr
+    dup = cli("add", "--pool", pool, "--sub", "1", "--catalog", catf, "--index", "1")
+    assert dup.returncode != 0 and "already in the pool" in dup.stderr, dup.stderr
+    bad = cli("add", "--pool", pool, "--sub", "1", "--catalog", catf, "--index", "3")
+    assert bad.returncode != 0 and "not supported" in bad.stderr, bad.stderr
+    assert cli("add", "--pool", pool, "--sub", "1", "--catalog", catf, "--index", "9").returncode != 0
+    assert cli("add", "--pool", pool, "--sub", "x", "--catalog", catf, "--index", "1").returncode != 0
+    assert oct(os.stat(pool).st_mode & 0o777) == "0o600"
+    assert [n["meta"]["label"] for n in json.load(open(pool))["nodes"]] == ["DE", "NL"]
+    assert cli("order", "--pool", pool, "2", "1").returncode == 0
+    assert [n["meta"]["label"] for n in json.load(open(pool))["nodes"]] == ["NL", "DE"]
+    assert cli("order", "--pool", pool, "1", "1").returncode != 0
+    # NL disappears from the catalog -> missing; comes back -> matched again
+    json.dump(dict(cat, nodes=[cat["nodes"][0]]), open(catf, "w"))
+    assert cli("rematch", "--pool", pool, "--sub", "1", "--catalog", catf).returncode == 0
+    assert [n["missing"] for n in json.load(open(pool))["nodes"]] == [True, False]
+    assert cli("count", "--pool", pool).stdout.split() == ["1", "2"]
+    json.dump(cat, open(catf, "w"))
+    assert cli("rematch", "--pool", pool, "--sub", "1", "--catalog", catf).returncode == 0
+    assert [n["missing"] for n in json.load(open(pool))["nodes"]] == [False, False]
+    # another subscription's refresh leaves these entries alone
+    json.dump(dict(cat, nodes=[]), open(catf, "w"))
+    assert cli("rematch", "--pool", pool, "--sub", "2", "--catalog", catf).returncode == 0
+    assert [n["missing"] for n in json.load(open(pool))["nodes"]] == [False, False]
+    r = cli("remove", "--pool", pool, "--position", "1")
+    assert r.returncode == 0 and r.stdout == "", r
+    assert cli("remove", "--pool", pool, "--position", "5").returncode != 0
+    assert cli("drop-sub", "--pool", pool, "--sub", "1").stdout.strip() == "0"
+    json.dump({"schema": 1, "nodes": [{"sub": "x", "meta": {}}]}, open(pool, "w"))
+    assert cli("count", "--pool", pool).returncode != 0          # malformed file is refused
+    assert cli("count", "--pool", os.path.join(tmp, "absent")).stdout.split() == ["0", "0"]
+PY
+
+    # The watchdog's decisions for one run, with scripted check results: offline
+    # only after FB_DOWN failures, the first candidate that answers, staying put
+    # when none does, returning only after FB_UP good checks, and never leaving a
+    # working node for one while a higher-priority one is recovering too.
+    py_case "mkfallback: watchdog decisions" "$SRC" <<'PY'
+import os, sys, tempfile
+sys.path.insert(0, sys.argv[1])
+import mkfallback as fb
+def entry(i):
+    return {"sub": "1", "meta": {"id": ("%x" % i) * 64, "label": "n%d" % i, "kind": "link",
+                                 "scheme": "vless", "server": "s"}, "missing": False}
+pool = [entry(i) for i in (1, 2, 3)]
+def key(i):
+    return "1:" + ("%x" % (i + 1)) * 64
+def world(up, applied):
+    def probe(i, kind):
+        return (True, 50, "") if up[i] else (False, 0, "timeout")
+    def apply(i, reason):
+        applied.append((i, reason))
+        return (True, "")
+    return probe, apply
+cfg = {"down": 3, "up": 2, "ret": True}
+active = ("1", pool[0]["meta"]["id"])
+on3 = ("1", pool[2]["meta"]["id"])
+# offline only after 3 failed runs, then the first candidate that answers (#2 is down too)
+state, applied = fb.load_state("/nonexistent"), []
+probe, apply = world([False, False, True], applied)
+for _ in range(2):
+    fb.run_once(pool, state, active, cfg, probe, apply, 0)
+assert applied == [] and state["nodes"][key(0)]["fails"] == 2, (applied, state)
+fb.run_once(pool, state, active, cfg, probe, apply, 0)
+assert [a[0] for a in applied] == [2] and "#1" in applied[0][1], applied
+# everything down: stay, and say so
+state, applied = fb.load_state("/nonexistent"), []
+probe, apply = world([False, False, False], applied)
+for _ in range(3):
+    fb.run_once(pool, state, active, cfg, probe, apply, 0)
+assert applied == [] and "no pool node online" in state["note"], state
+# return: on #3, #1 back; one return check per run in turn (#1, #2, #1): back after 2 good checks of #1
+state, applied = fb.load_state("/nonexistent"), []
+probe, apply = world([True, False, True], applied)
+for _ in range(3):
+    fb.run_once(pool, state, on3, cfg, probe, apply, 0)
+assert [a[0] for a in applied] == [0], (applied, state)
+# the run that returns judged the tunnel of the core it replaced: not kept
+state, applied = fb.load_state("/nonexistent"), []
+probe, apply = world([True, False, True], applied)
+def live_down(i, kind):
+    return (False, 0, "timeout") if kind == "live" else probe(i, kind)
+for _ in range(3):
+    fb.run_once(pool, state, on3, cfg, live_down, apply, 0)
+assert [a[0] for a in applied] == [0] and state["tunnel"] == "ok", (applied, state)
+# a recovering higher entry holds back a lower one that is already online
+state, applied = fb.load_state("/nonexistent"), []
+state["nodes"][key(0)] = {"fails": 0, "oks": 1, "at": 0, "ms": 0, "err": ""}
+state["nodes"][key(1)] = {"fails": 0, "oks": 5, "at": 0, "ms": 0, "err": ""}
+state["rot"] = 1                                  # this run's return check is #2
+probe, apply = world([True, True, True], applied)
+fb.run_once(pool, state, on3, cfg, probe, apply, 0)
+assert applied == [], applied
+# no return when FB_RETURN is off
+state, applied = fb.load_state("/nonexistent"), []
+probe, apply = world([True, True, True], applied)
+for _ in range(5):
+    fb.run_once(pool, state, on3, dict(cfg, ret=False), probe, apply, 0)
+assert applied == [], applied
+# the live check fails but the node answers through a test core: no failure, tunnel flagged
+state, applied, kinds = fb.load_state("/nonexistent"), [], []
+def probe_live_down(i, kind):
+    kinds.append(kind)
+    return (kind == "core", 9, "" if kind == "core" else "timeout")
+for _ in range(4):
+    fb.run_once(pool, state, active, cfg, probe_live_down, lambda i, r: (applied.append(i), (True, ""))[1], 0)
+assert applied == [] and state["tunnel"] == "failing" and state["nodes"][key(0)]["fails"] == 0, state
+assert kinds[:2] == ["live", "core"], kinds
+# no UniFi client interface: the test core decides, and nothing is flagged
+state = fb.load_state("/nonexistent")
+fb.run_once(pool, state, active, cfg, lambda i, k: (k == "core", 9, "nolive" if k == "live" else ""),
+            lambda i, r: (True, ""), 0)
+assert state["tunnel"] == "ok", state
+# the active node is not in the pool: the highest-priority entry that answers, right away
+state, applied = fb.load_state("/nonexistent"), []
+probe, apply = world([False, True, True], applied)
+fb.run_once(pool, state, ("9", "f" * 64), cfg, probe, apply, 0)
+assert [a[0] for a in applied] == [1], applied
+# a switch that cannot be applied counts as offline and the next candidate is tried
+state, applied = fb.load_state("/nonexistent"), []
+def apply_fail_first(i, reason):
+    applied.append(i)
+    return (i != 1, "test failed")
+probe, _ = world([False, True, True], [])
+for _ in range(3):
+    fb.run_once(pool, state, active, cfg, probe, apply_fail_first, 0)
+assert applied == [1, 2], applied
+# a missing entry is skipped; fewer than 2 usable entries means no run at all
+state, applied = fb.load_state("/nonexistent"), []
+gone = [entry(1), dict(entry(2), missing=True)]
+probe, apply = world([False, True], applied)
+for _ in range(3):
+    fb.run_once(gone, state, ("1", gone[0]["meta"]["id"]), cfg, probe, apply, 0)
+assert applied == [] and state["nodes"] == {}, state
+with tempfile.TemporaryDirectory() as tmp:
+    bad = os.path.join(tmp, "s")
+    open(bad, "w").write("{oops")
+    assert fb.load_state(bad)["nodes"] == {}
+PY
+
+    # A switch the CLI refuses as stale (the user acted during the run) ends the
+    # run: no other candidate is tried and no switch is recorded.
+    py_case "mkfallback: a stale switch ends the run" "$SRC" <<'PY'
+import json, os, subprocess, sys, tempfile
+src = sys.argv[1]; sys.path.insert(0, src)
+import mkfallback as fb
+with tempfile.TemporaryDirectory() as tmp:
+    pool = os.path.join(tmp, "fallback.json")
+    fb.save_pool(pool, [{"sub": "1", "meta": {"id": c * 64, "label": c, "kind": "link", "scheme": "vless",
+                                             "server": "s"}, "missing": False} for c in "ab"])
+    cli = os.path.join(tmp, "cli")
+    with open(cli, "w") as fh:
+        fh.write('#!/bin/sh\ncase "$1" in _fallback-probe) echo "ok 9" ;;\n'
+                 '_fallback-apply) echo x >> "%s/applies"; echo "the active node changed"; exit 3 ;; esac\n' % tmp)
+    os.chmod(cli, 0o755)
+    out = subprocess.run([sys.executable, os.path.join(src, "mkfallback.py"), "run", "--pool", pool,
+                          "--state", os.path.join(tmp, "state"), "--last", os.path.join(tmp, "last"),
+                          "--selected", os.path.join(tmp, "none.json"), "--cli", cli, "--down", "3",
+                          "--up", "5", "--return", "on", "--timeout", "5"],
+                         stdout=subprocess.PIPE, universal_newlines=True)
+    assert out.returncode == 0 and "skipped" in out.stdout, out
+    assert open(os.path.join(tmp, "applies")).read().count("x") == 1
+    assert not os.path.exists(os.path.join(tmp, "last"))
+    assert json.load(open(os.path.join(tmp, "state")))["note"] == ""
+PY
+
+    # Long-running behavior: an outage (nothing answers, e.g. the WAN is down)
+    # costs one candidate check per run after the first sweep; the state keeps
+    # only pool nodes; old results show their age; too few usable nodes is said.
+    py_case "mkfallback: outages, old results, too few nodes" "$SRC" <<'PY'
+import contextlib, io, json, os, sys, tempfile, time
+sys.path.insert(0, sys.argv[1])
+import mkfallback as fb
+def entry(i, missing=False):
+    return {"sub": "1", "meta": {"id": ("%x" % i) * 64, "label": "n%d" % i, "kind": "link",
+                                 "scheme": "vless", "server": "s"}, "missing": missing}
+pool = [entry(i) for i in (1, 2, 3, 4)]
+active = ("1", pool[0]["meta"]["id"])
+cfg = {"down": 3, "up": 2, "ret": True}
+calls = []
+def down(i, kind):
+    calls.append((i, kind))
+    return (False, 0, "timeout")
+state = fb.load_state("/nonexistent")
+state["nodes"]["1:" + "e" * 64] = {"fails": 0, "oks": 1, "at": 0, "ms": 0, "err": ""}
+for _ in range(3):
+    fb.run_once(pool, state, active, cfg, down, lambda i, r: (True, ""), 0)
+assert "1:" + "e" * 64 not in state["nodes"], state["nodes"]          # gone from the pool, gone from the state
+assert [c for c in calls if c[0] != 0] == [(1, "core"), (2, "core"), (3, "core")], calls   # the first sweep
+for run in range(3):
+    del calls[:]
+    fb.run_once(pool, state, active, cfg, down, lambda i, r: (True, ""), 0)
+    others = [c for c in calls if c[0] != 0]
+    assert len(others) == 1, (run, calls)                              # then one candidate per run
+seen = set()
+for _ in range(3):
+    del calls[:]
+    fb.run_once(pool, state, active, cfg, down, lambda i, r: (True, ""), 0)
+    seen.update(c[0] for c in calls if c[0] != 0)
+assert seen == {1, 2, 3}, seen                                           # in turn: every candidate gets checked
+# the active node dies while nothing has been unreachable before: a full sweep finds #4 at once
+applied = []
+state = fb.load_state("/nonexistent")
+for _ in range(3):
+    fb.run_once(pool, state, active, cfg, lambda i, k: (i == 3, 9, "" if i == 3 else "timeout"),
+                lambda i, r: (applied.append(i), (True, ""))[1], 0)
+assert applied == [3], applied
+with tempfile.TemporaryDirectory() as tmp:
+    pf, sf, lf, af = (os.path.join(tmp, n) for n in ("pool", "state", "last", "sel"))
+    fb.save_pool(pf, [entry(1), entry(2, missing=True)])
+    json.dump({"sub": "1", "id": "1" * 64}, open(af, "w"))
+    now = int(time.time())
+    json.dump({"schema": 1, "rot": 0, "nodes": {"1:" + "1" * 64: {"fails": 0, "oks": 3, "at": now - 7200,
+                                                                    "ms": 40, "err": ""}}}, open(sf, "w"))
+    args = type("A", (), dict(pool=pf, state=sf, last=lf, selected=af, subs_dir=tmp, short=False))()
+    for cmd in (fb.cmd_show, fb.cmd_status):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cmd(args)
+        assert "fewer than 2 pool nodes" in out.getvalue(), out.getvalue()
+        if cmd is fb.cmd_show:
+            assert "(checked " in out.getvalue(), out.getvalue()        # two hours old: says so
+    # the main menu's short form: no name, but every warning
+    args.short = True
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        fb.cmd_status(args)
+    assert out.getvalue() == "active #1 of 2, inactive: fewer than 2 pool nodes are available\n", out.getvalue()
+PY
 
     # Xray reads JSON field names case-insensitively: a field the validator or
     # sanitizer handles must not slip past it spelled differently ("Inbounds",
@@ -1111,13 +1851,15 @@ huge = json.dumps(base).replace('"port": 443', '"port": 1e309').replace("}", ', 
 cat = mksub.process_body(("[" + huge + "," + json.dumps(good) + "]").encode())
 assert [n["recognized"] for n in cat["nodes"]] == [False, True], cat["nodes"]
 PY
+
     # Provider text in hostile shapes: cleaning a label stays fast however long
-    # it is, error messages never carry terminal control codes, and a feed is
-    # refused if its saved node list would be too large to read back.
-    py_case "provider text: fast cleaning, clean errors, readable catalog" "$SRC" <<'PY'
+    # it is, error messages never carry terminal control codes, a feed is
+    # refused if its saved node list would be too large to read back, and a
+    # refresh that maps two pool nodes onto one keeps the pool readable.
+    py_case "provider text: fast cleaning, clean errors, readable catalog and pool" "$SRC" <<'PY'
 import json, os, subprocess, sys, tempfile, time
 src = sys.argv[1]; sys.path.insert(0, src)
-import mksub
+import mksub, mkfallback
 t = time.time()
 assert "\x1b" not in mksub.clean("\x1b]" * 40000, 36)
 assert time.time() - t < 0.5, time.time() - t                   # was ~2 s on a laptop, quadratic
@@ -1139,6 +1881,18 @@ with tempfile.TemporaryDirectory() as tmp:
                         stdout=open(out, "wb"), stderr=subprocess.PIPE).returncode
     if rc == 0:
         mksub._load(out)                                         # whatever fetch emits must read back
+    # pool: two London entries, one London node after the refresh
+    def node(server):
+        return mksub.node_from_link("trojan://p@%s:443?security=tls#London" % server)
+    old_a, old_b, new = node("a.example.com"), node("b.example.com"), node("c.example.com")
+    for n, nd in enumerate((old_a, old_b), 1):
+        nd["n"] = n
+    pool = [{"sub": "1", "meta": mksub._selection_meta(nd), "missing": False} for nd in (old_a, old_b)]
+    new["n"] = 1
+    pf = os.path.join(tmp, "pool")
+    mkfallback.save_pool(pf, mkfallback.rematch(pool, "1", {"nodes": [new]}))
+    loaded = mkfallback.load_pool(pf)
+    assert sorted(e["missing"] for e in loaded) == [False, True], loaded
 PY
 
     # A provider that answers slowly enough never trips a per-read timeout; the
@@ -1146,7 +1900,7 @@ PY
     # Updates take the branch's own newest commit whose tests passed long enough
     # ago, never a commit a merge brought in from the other branch.
     _ud2="$(mktemp -d)"
-    { echo 'PROJECT_REPO=o/r; py() { python3 "$@"; }'; sed -n '/^update_candidate() {/,/^}/p' "$SRC/proxy-unifi"; } > "$_ud2/lib.sh"
+    { echo 'PROJECT_REPO=o/r; py() { python3 "$@"; }'; fn_src update_candidate; } > "$_ud2/lib.sh"
     py_case "updates pick the newest tested commit of the branch's own line" "$_ud2/lib.sh" <<'PY'
 import http.server, json, os, subprocess, sys, threading, time
 lib = sys.argv[1]
@@ -1215,7 +1969,7 @@ PY
     {
         echo "XRAY='$_xt/xray'; XRAY_MIN_SAFE_TAG=v26.7.11; py() { python3 \"\$@\"; }"
         echo "resolve_latest_tag() { cat '$_xt/latest' 2>/dev/null; }"
-        for _fn in xray_tag_at_least _xray_target_tag; do sed -n "/^$_fn() {/,/^}/p" "$SRC/proxy-unifi"; done
+        fn_src xray_tag_at_least _xray_target_tag
     } > "$_xt/lib.sh"
     _xt_case() {   # <latest or -> <installed version or -> → the chosen tag
         if [ "$1" = - ]; then rm -f "$_xt/latest"; else echo "$1" > "$_xt/latest"; fi
@@ -1230,10 +1984,12 @@ PY
     rm -rf "$_xt"
 
     py_case "subscription fetch ends at its deadline" "$SRC" <<'PY'
-import subprocess, sys, time
+import subprocess, sys, tempfile, time
+url = tempfile.NamedTemporaryFile("w", suffix=".url", delete=False)
+url.write("https://x.example/"); url.close()
 code = ("import sys, time; sys.path.insert(0, %r); import mksub; mksub.DEADLINE = 1; "
         "mksub.fetch_url = lambda *a: time.sleep(30); "
-        "sys.argv = ['mksub.py', 'fetch', '--url', 'https://x.example/']; mksub.main()" % sys.argv[1])
+        "sys.argv = ['mksub.py', 'fetch', '--url-file', %r]; mksub.main()" % (sys.argv[1], url.name))
 start = time.time()
 done = subprocess.run([sys.executable, "-c", code], stderr=subprocess.PIPE, timeout=25)
 assert time.time() - start < 6 and done.returncode != 0, (time.time() - start, done)
@@ -2019,6 +2775,70 @@ EOF
 tags = [r.get("inboundTag") for r in json.load(open(sys.argv[1]))["routing"]["rules"]]
 assert tags == [["socks", "http"], None], tags' "$_d/pool/01-provider.json"
     then ok "xray balancer pool (-confdir)"; else bad "xray balancer pool (-confdir)"; fi
+    # Kernel ingress: the overlay replaces the WireGuard inbound by tag in a
+    # link config and in a pool, and the userspace (empty) overlay keeps it.
+    {
+        echo 'py() { python3 "$@"; }'
+        echo 'INGRESS_HOST_IP=169.254.77.1; INGRESS_PORT=41820'
+        fn_src ingress_overlay_for
+    } > "$_d/overlay.sh"
+    echo '{}' > "$_d/empty.json"
+    # shellcheck disable=SC2016 # $1-$6 expand inside the child shell.
+    if gx "vless://$UUID@h:443?security=tls&type=grpc&sni=a" \
+       && sh -c '. "$1"; ingress_overlay_for "$2" > "$3" && ingress_overlay_for "$4" "$5" > "$6"' sh \
+           "$_d/overlay.sh" "$_d/c.json" "$_d/kernel.json" \
+           "$_d/pool/01-provider.json" "$_d/pool/99-overlay.json" "$_d/pool-kernel.json" \
+       && "$XR" run -dump -config "$_d/c.json" -config "$_d/kernel.json" > "$_d/link.dump" 2>/dev/null \
+       && "$XR" run -dump -config "$_d/pool/01-provider.json" -config "$_d/pool/99-overlay.json" \
+           -config "$_d/pool-kernel.json" > "$_d/pool.dump" 2>/dev/null \
+       && "$XR" run -dump -config "$_d/c.json" -config "$_d/empty.json" > "$_d/empty.dump" 2>/dev/null \
+       && python3 - "$_d" <<'PY'
+import json, os, sys
+def dump(name):
+    return json.load(open(os.path.join(sys.argv[1], name)))
+for name, tag in (("link.dump", "wg-in"), ("pool.dump", "socks")):
+    only, = dump(name)["inbounds"]
+    assert (only["tag"], only["protocol"]) == (tag, "dokodemo-door"), only
+    assert (only["listen"], only["port"]) == ("169.254.77.1", 41820), only
+    assert only["streamSettings"]["sockopt"]["tproxy"] == "tproxy", only
+    assert only["sniffing"]["enabled"] is True, only
+def guarded(outbound):
+    rules = (outbound.get("settings") or {}).get("finalRules") or []
+    return bool(rules) and rules[-1]["action"] == "block" and "127.0.0.0/8" in rules[-1]["ip"]
+# Direct outbounds carry the private-target block, in their original places.
+link = dump("link.dump")["outbounds"]
+assert [o["tag"] for o in link] == ["proxy", "direct", "block"], link
+assert guarded(link[1]) and not guarded(link[0]), link
+pool = dump("pool.dump")["outbounds"]
+assert [o["tag"] for o in pool] == ["proxy", "proxy-2", "block"], pool
+# Only the rules that can match the tunnel's traffic remain.
+tags = [r.get("inboundTag") for r in dump("pool.dump")["routing"]["rules"]]
+assert tags == [["socks", "http"], None], tags
+assert guarded(pool[0]) and guarded(pool[1]), pool
+empty = dump("empty.dump")
+only, = empty["inbounds"]
+assert (only["tag"], only["protocol"]) == ("wg-in", "wireguard"), only
+assert not any(guarded(o) for o in empty["outbounds"]), empty["outbounds"]
+PY
+    then ok "xray loads the kernel ingress overlay (link and pool)"
+    else bad "xray loads the kernel ingress overlay (link and pool)"; fi
+    # sing-box: the kernel-mode config swaps the WireGuard endpoint for a tproxy
+    # inbound under its tag, and sing-box accepts it.
+    fn_src ingress_singbox_for >> "$_d/overlay.sh"
+    # shellcheck disable=SC2016 # $1-$3 expand inside the child shell.
+    if gs "hysteria2://pw@h:443?sni=h" \
+       && sh -c '. "$1"; ingress_singbox_for "$2" > "$3"' sh "$_d/overlay.sh" "$_d/s.json" "$_d/sb-kernel.json" \
+       && "$SG" check -c "$_d/sb-kernel.json" >/dev/null 2>&1 \
+       && python3 - "$_d/s.json" "$_d/sb-kernel.json" <<'PY'
+import json, sys
+before, after = (json.load(open(p)) for p in sys.argv[1:])
+assert not after["endpoints"], after["endpoints"]
+assert after["inbounds"] == [{"type": "tproxy", "tag": "wg-in", "listen": "169.254.77.1",
+                              "listen_port": 41820}], after["inbounds"]
+assert (after["route"], after["outbounds"]) == (before["route"], before["outbounds"])
+PY
+    then ok "sing-box loads its kernel ingress config"
+    else bad "sing-box loads its kernel ingress config"; fi
     # proxy ping's pool core answers before the balancer's first health check
     # finishes: until then leastLoad sends everything to the fallback, here a
     # blackhole. The health check's target answers only after the ping.
@@ -2066,12 +2886,153 @@ print(json.dumps(c))' "http://127.0.0.1:$_wp/slow" > "$_d/race-core.json"
     else bad "ping's pool core answers before the balancer's health check (got: $_code)"; fi
     rm -rf "$_d"
 
+    # proxy bench: throughput and the core's CPU through a real SOCKS core that
+    # runs under safeexec exactly like the CLI's probe core.
+    _bd="$(mktemp -d)"
+    start_bulk_server "$_bd"; bench_lib "$_bd"
+    _sp="$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')"
+    printf '{"inbounds":[{"listen":"127.0.0.1","port":%s,"protocol":"socks"}],"outbounds":[{"protocol":"freedom"}]}' \
+        "$_sp" > "$_bd/socks.json"
+    python3 "$SRC/safeexec.py" --user "$(id -un)" --timeout 60 --memory-mb 512 --fsize-mb 1 -- \
+        "$XR" run -config "$_bd/socks.json" >/dev/null 2>&1 &
+    _sx=$!; _i=0
+    until python3 -c 'import socket,sys; socket.create_connection(("127.0.0.1",int(sys.argv[1])),0.2)' "$_sp" 2>/dev/null \
+          || [ "$_i" -ge 50 ]; do
+        _i=$((_i + 1)); sleep 0.1 2>/dev/null || sleep 1
+    done
+    # shellcheck disable=SC2016 # $1-$4 expand inside the child shell.
+    _r="$(sh -c '. "$1"; _bench_run 3 "$2" "$3" "$4"' sh "$_bd/bench-lib.sh" \
+        "http://127.0.0.1:$_bulk_port/" "socks5h://127.0.0.1:$_sp" "$_sx")"
+    kill "$_sx" "$_bulk_pid" 2>/dev/null; wait "$_sx" "$_bulk_pid" 2>/dev/null
+    if printf '%s\n' "$_r" | awk 'NF == 4 && $1 > 0 && $3 > 0 && $4 == "-" { found=1 } END { exit !found }'
+    then ok "bench measures a SOCKS core's throughput and CPU"
+    else bad "bench measures a SOCKS core's throughput and CPU (got: $_r)"; fi
+    rm -rf "$_bd"
+
+    # A probe core must not outlive its caller: cleanup has to reach safeexec
+    # itself, which then stops the core's process group.
+    _pd="$(mktemp -d)"
+    printf 'vless://b831381d-6324-4d53-ad4f-8cda48b30811@127.0.0.1:9?security=none&type=tcp#probe' > "$_pd/link"
+    {
+        cat <<SH
+XRAY='$XR'; MKXRAY='$SRC/mkxray.py'; MKJSON='$SRC/mkjson.py'; SAFEEXEC='$SRC/safeexec.py'
+OUTBOUND_LINK='$_pd/link'; RUN_DIR='$_pd'; PING_TIMEOUT=5; INGRESS_ACTIVE='$_pd/none'
+SH
+        cat <<'SH'
+have() { command -v "$1" >/dev/null 2>&1; }
+py() { python3 "$@"; }
+err() { echo "$*" >&2; }
+c_grn() { echo "$*"; }; c_red() { echo "$*"; }; c_ylw() { echo "$*"; }
+current_engine() { echo xray; }
+unifi_client_if() { :; }   # no UniFi VPN client: ping through a test core
+ensure_run_dir() { :; }
+ensure_service_user() { SERVICE_USER="$(id -un)"; SERVICE_GROUP="$(id -gn)"; }
+chown() { :; }   # the CLI hands the run dir to root; CI does not run as root
+SH
+        fn_src py_bin _free_port _ping_cleanup
+        sed -n '/^_socket_listening() {/,/^tcp_socket_listening()/p; /^_probe_start() {/,/^}/p' "$SRC/proxy-unifi"
+        fn_src _ms_from_seconds ping_proxy _http_probe
+        fn_src service_healthy socket_owned_by_pid ingress_active
+    } > "$_pd/lib.sh"
+    {
+        cat "$_pd/lib.sh"
+        cat <<'SH'
+_probe_start 30 256 || exit 1
+_ping_cleanup
+sleep 0.5
+! ps -eo args | awk -v cfg="$RUN_DIR/ping.json" 'index($0, cfg) && !/awk/' | grep -q .
+SH
+    } > "$_pd/probe.sh"
+    if have ss && sh "$_pd/probe.sh"; then ok "probe core stops with its caller"
+    elif have ss; then bad "probe core stops with its caller"
+    else printf '  skip probe core cleanup (ss not installed)\n'; fi
+
+    # proxy ping names the error instead of calling every failure a timeout,
+    # and with the service up it goes through the UniFi VPN client's interface.
+    python3 -u -m http.server 0 --bind 127.0.0.1 --directory "$_pd" > "$_pd/web.log" 2>&1 &
+    _web=$!; _i=0
+    until _wp="$(sed -n 's/.* port \([0-9]*\) .*/\1/p' "$_pd/web.log")" && [ -n "$_wp" ] || [ "$_i" -ge 100 ]; do
+        _i=$((_i + 1)); sleep 0.05 2>/dev/null || sleep 1
+    done
+    export PING_URL="http://127.0.0.1:$_wp/"
+    # shellcheck disable=SC2016 # $1 expands inside the child shell.
+    _dead="$(sh -c '. "$1"; ping_proxy head' sh "$_pd/lib.sh" 2>&1)"
+    _lo=lo; [ "$(uname)" != Darwin ] || _lo=lo0
+    # A stand-in for the running core holds the WireGuard port; the ping must
+    # find it healthy and leave it running.
+    python3 -c 'import socket, sys, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("127.0.0.1", 0))
+open(sys.argv[1] + ".tmp", "w").write(str(s.getsockname()[1]))
+__import__("os").rename(sys.argv[1] + ".tmp", sys.argv[1])
+time.sleep(120)' "$_pd/core.port" &
+    _core=$!; _i=0
+    while [ ! -s "$_pd/core.port" ] && [ "$_i" -lt 100 ]; do
+        _i=$((_i + 1)); sleep 0.05 2>/dev/null || sleep 1
+    done
+    # shellcheck disable=SC2016 # $1-$4 expand inside the child shell.
+    _live="$(sh -c '. "$1"; _if="$2"; WG_PORT="$3"; _core="$4"
+unifi_client_if() { echo "$_if"; }
+systemctl() { printf "ActiveState=active\nMainPID=%s\n" "$_core"; }
+ping_proxy get' sh "$_pd/lib.sh" "$_lo" "$(cat "$_pd/core.port" 2>/dev/null)" "$_core" 2>&1)"
+    _alive=0; kill -0 "$_core" 2>/dev/null && _alive=1
+    # Proxy settings in the environment never route a check around the node.
+    # shellcheck disable=SC2016 # $1 expands inside the child shell.
+    _bypass="$(NO_PROXY='*' no_proxy='*' sh -c '. "$1"; _http_probe --proxy socks5h://127.0.0.1:9 "$PING_URL"; echo "$_rc"' \
+        sh "$_pd/lib.sh" 2>&1)"
+    # The fallback watchdog checks a pool node that is not active through a
+    # test core built for that node.
+    printf '%s' '{"inbounds":[{"tag":"socks","protocol":"socks","listen":"127.0.0.1","port":10808}],"outbounds":[{"protocol":"freedom","tag":"proxy"}]}' \
+        > "$_pd/node.json"
+    # shellcheck disable=SC2016 # $1-$2 expand inside the child shell.
+    _node="$(sh -c '. "$1"; _probe_start 30 256 xraypool "$2" || exit 1
+_http_probe -X GET --proxy "${_proxy_scheme}://127.0.0.1:${_port}" "$PING_URL"; _ping_cleanup
+echo "$_rc $_code"' sh "$_pd/lib.sh" "$_pd/node.json" 2>&1)"
+    unset PING_URL
+    kill "$_web" "$_core" 2>/dev/null; wait "$_web" "$_core" 2>/dev/null
+    if ! have ss; then printf '  skip proxy ping (ss not installed)\n'
+    elif printf '%s\n' "$_dead" | grep -q '^via proxy (HEAD): failed (test core): .' \
+         && ! printf '%s\n' "$_dead" | grep -q timeout \
+         && printf '%s\n' "$_live" | grep -Eq '^via proxy \(GET\): [0-9]+ ms  \(HTTP 200, live tunnel '"$_lo"'\)$' \
+         && [ "$_alive" = 1 ] && [ "$_node" = "0 200" ] && [ "$_bypass" != 0 ]
+    then ok "proxy ping: a dead server's error, the live tunnel leaves the core running, a pool node's own test core"
+    else bad "proxy ping: a dead server's error, the live tunnel leaves the core running, a pool node's own test core (got: $_dead / $_live / core alive $_alive / node $_node)"; fi
+    rm -rf "$_pd"
+
     if [ "${PROXY_UNIFI_QUICK:-}" = 1 ]; then
         printf '  skip sandboxed CLI lifecycle (deferred: PROXY_UNIFI_QUICK=1)\n'
     # Traced so a failure's tail names the step that broke (set -e stops there).
     elif sh -x "$ROOT/tests/lifecycle.sh" "$XR" >"$_d.lifecycle" 2>&1; then ok "sandboxed CLI lifecycle + rollback"
     else bad "sandboxed CLI lifecycle + rollback"; tail -n 20 "$_d.lifecycle"; fi
     rm -f "$_d.lifecycle"
+
+    # Kernel WireGuard ingress end to end changes the host's network, so it
+    # runs only as root, or with sudo where PROXY_UNIFI_LAB=1 allows it (CI).
+    if [ "${PROXY_UNIFI_QUICK:-}" = 1 ]; then
+        _lab="INFO deferred: PROXY_UNIFI_QUICK=1"; _lab_rc=77
+    elif [ "$(id -u)" = 0 ]; then
+        _lab="$(sh "$ROOT/tests/ingress-lab.sh" "$XR" "$SG" 2>&1)"; _lab_rc=$?
+    elif [ "${PROXY_UNIFI_LAB:-}" = 1 ] && sudo -n true 2>/dev/null; then
+        _lab="$(sudo -n sh "$ROOT/tests/ingress-lab.sh" "$XR" "$SG" 2>&1)"; _lab_rc=$?
+    else
+        _lab="INFO needs root (or PROXY_UNIFI_LAB=1 with sudo)"; _lab_rc=77
+    fi
+    if [ "$_lab_rc" = 77 ]; then
+        printf '  skip kernel ingress lab (%s)\n' "$(printf '%s\n' "$_lab" | sed -n 's/^INFO //p' | tail -1)"
+    else
+        _lab_fail=0
+        while IFS= read -r _line; do
+            case "$_line" in
+                "PASS "*) ok "ingress lab: ${_line#PASS }" ;;
+                "FAIL "*) bad "ingress lab: ${_line#FAIL }"; _lab_fail=1 ;;
+                "INFO "*) printf '  info %s\n' "${_line#INFO }" ;;
+                *) printf '       %s\n' "$_line" ;;
+            esac
+        done <<EOF
+$_lab
+EOF
+        [ "$_lab_rc" = 0 ] || [ "$_lab_fail" = 1 ] || bad "ingress lab exited with status $_lab_rc"
+    fi
 }
 
 # -------------------------------------------------------------------------
@@ -2082,6 +3043,32 @@ print(json.dumps(c))' "http://127.0.0.1:$_wp/slow" > "$_d/race-core.json"
 network_tests() {
     have openssl || { printf '== network == (skipped: openssl not found)\n'; return; }
     echo "== network =="
+
+    # proxy bench without a proxy: streams finish, rates add up, and no core
+    # process is sampled.
+    _bd="$(mktemp -d)"
+    start_bulk_server "$_bd"; bench_lib "$_bd"
+    # shellcheck disable=SC2016 # $1-$2 expand inside the child shell.
+    _r="$(sh -c '. "$1"; _bench_run 2 "$2"' sh "$_bd/bench-lib.sh" "http://127.0.0.1:$_bulk_port/")"
+    kill "$_bulk_pid" 2>/dev/null; wait "$_bulk_pid" 2>/dev/null
+    if printf '%s\n' "$_r" | awk 'NF == 4 && $1 > 0 && $3 == 0 && $4 == "-" { found=1 } END { exit !found }'
+    then ok "bench measures a direct download"
+    else bad "bench measures a direct download (got: $_r)"; fi
+    # A target that refuses (a rate limit) is named, not reported as unreachable.
+    python3 -c 'import http.server as h
+class R(h.BaseHTTPRequestHandler):
+    def do_GET(self): self.send_response(429); self.send_header("Content-Length", "0"); self.end_headers()
+    def log_message(self, *a): pass
+s = h.HTTPServer(("127.0.0.1", 0), R); print(s.server_port, flush=True); s.serve_forever()' > "$_bd/429.port" &
+    _rl_pid=$!; _i=0; while [ ! -s "$_bd/429.port" ] && [ "$_i" -lt 50 ]; do _i=$((_i + 1)); sleep 0.1; done
+    # shellcheck disable=SC2016 # $1-$2 expand inside the child shell.
+    _r="$(sh -c '. "$1"; _bench_run 2 "$2"' sh "$_bd/bench-lib.sh" "http://127.0.0.1:$(cat "$_bd/429.port")/")"
+    kill "$_rl_pid" 2>/dev/null; wait "$_rl_pid" 2>/dev/null
+    { printf '%s\n' "$_r" | awk 'NF == 4 && $1 == 0 && $4 == 429 { found=1 } END { exit !found }' \
+        && _bench_why="$(fn_src _bench_refusal | { cat; echo '_bench_refusal 429 x'; } | sh)" \
+        && [ "$_bench_why" = "the target answered HTTP 429: rate-limited; try again later or pass another URL" ]; } \
+        && ok "bench names a target's refusal" || bad "bench names a target's refusal (got: $_r / ${_bench_why:-})"
+    rm -rf "$_bd"
     _d="$(mktemp -d)"
     openssl req -x509 -newkey rsa:2048 -keyout "$_d/key.pem" -out "$_d/cert.pem" -days 1 \
         -nodes -subj '/CN=127.0.0.1' -addext 'subjectAltName=IP:127.0.0.1' >/dev/null 2>&1 \
