@@ -932,6 +932,7 @@ log() { echo "$*" >> "$WORK/calls"; }
 systemctl() { log "$1"; }
 sleep() { :; }
 c_ylw() { log warn; }
+err() { :; }; health_why() { :; }; engine_label() { echo Xray; }
 ingress_wanted() { [ "${WANTED:-1}" = 1 ]; }
 service_healthy() {
     if [ -e "$INGRESS_FAILS" ]; then [ "${USERSPACE:-1}" = 1 ]; else [ "${KERNEL:-1}" = 1 ]; fi
@@ -969,6 +970,7 @@ service_healthy() { [ "${HEALTHY:-1}" = 1 ]; }
 _ingress_count_failure() { log count_failure; }
 _ingress_rules_ok() { log rules_ok; [ "${RULES_OK:-1}" = 1 ]; }
 _ingress_rules_add() { log rules_add; }
+_ingress_rt_route() { :; }
 SH
         fn_src ingress_active _unit_state fw_reconcile
         cat <<'SH'

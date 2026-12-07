@@ -1,12 +1,11 @@
 name: ci
 
 # Every push runs the quick checks: static, parsers, and the real cores. The
-# slow ones (the sandboxed CLI lifecycle, and the kernel ingress lab where the
-# branch has one) are deferred to pull requests, a weekly run of both branches
-# (Mondays 03:00 UTC), and "Run workflow" on demand. Documentation-only changes run nothing.
+# slow ones (the sandboxed CLI lifecycle and the kernel ingress lab) are
+# deferred to pull requests, a weekly run (Mondays 03:00 UTC), and "Run workflow" on demand. Documentation-only changes run nothing.
 on:
   push:
-    branches: [main, experimental]
+    branches: [main]
     paths-ignore: ["**.md", "docs/**", "LICENSE"]
   pull_request:
     paths-ignore: ["**.md", "docs/**", "LICENSE"]
@@ -27,23 +26,19 @@ jobs:
   test:
     name: >-
       Python ${{ matrix.python-version }}
-      (${{ matrix.python-version == '3.9' && 'gateway compatibility' || 'current runtime and cores' }})${{
-      matrix.ref && format(' on {0}', matrix.ref) || '' }}
+      (${{ matrix.python-version == '3.9' && 'gateway compatibility' || 'current runtime and cores' }})
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.9", "3.14"]
-        # The schedule runs on the default branch: test both branches from there.
-        ref: ${{ fromJSON(github.event_name == 'schedule' && '["main", "experimental"]' || '[""]') }}
     env:
       FULL: ${{ github.event_name != 'push' && matrix.python-version == '3.14' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: ${{ matrix.ref }}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}

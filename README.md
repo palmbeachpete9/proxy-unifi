@@ -69,7 +69,7 @@ selected profile.
 
 For Xray and sing-box links and Xray JSON profiles, the gateway's kernel can
 terminate the UniFi VPN Client's WireGuard instead of the core. This mode is off
-on `main` (it is the default on `experimental`): turn it on in `proxy` →
+by default: turn it on in `proxy` →
 WireGuard settings → Ingress (`kernel`). Xray's own WireGuard
 decrypts in userspace, one packet at a time: on a UCG-Ultra that held the tunnel
 near 35 Mbit/s while the proxy outbound alone reached ~350 Mbit/s. On the same
@@ -366,7 +366,7 @@ every boot.
 
 The menu's **Updates** entry updates proxy-unifi, the proxy cores (Xray,
 sing-box, AmneziaWG), and the geo files. **Update proxy-unifi now** installs the
-newest version of the branch you installed (`main` or `experimental`) whose
+newest version of `main` whose
 GitHub tests passed; each update does nothing when you already have it.
 
 **Automatic updates** are off until you turn them on there. Once on, the gateway
