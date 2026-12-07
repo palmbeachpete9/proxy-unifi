@@ -44,6 +44,29 @@ After the script finishes the installation, run `proxy` for the management menu:
 
 The created `.conf` file & Ubiquiti WireGuard config is persistent for the entire script's life. Swapping proxy links or protocols from one to another does **not** change it, making it easier to maintain.
 
+### Recommended: turn on the fast path
+
+For Xray and sing-box connections (AmneziaWG profiles keep their own WireGuard),
+two settings make the tunnel much faster. Both are off after installation:
+
+1. Run `proxy` → **9. Change WireGuard settings** → **4. Ingress**, and type
+   `kernel`. The gateway's kernel now handles the UniFi VPN Client's WireGuard
+   instead of the proxy core; the service reloads and says
+   `Kernel WireGuard ingress is active.`
+2. Run `proxy` → **9. Change WireGuard settings** → **5. LAN route**, and type
+   `on`. LAN traffic that your Policy Engine route sends to this VPN Client then
+   reaches the core without being encrypted into WireGuard at all.
+3. Check: `proxy` → **15. Check status** shows `ingress:   kernel WireGuard`
+   and `lan route: on via table …`. `waiting for a Policy Table route` means the
+   Policy Engine route (step 3 of Getting started) is not set up yet.
+4. Optionally measure: `proxy` → **19. Speed test**.
+
+If the kernel path cannot start, the service falls back to the core's own
+WireGuard by itself, and **Check status** says why. UniFi firewall rules written
+for the VPN Client's interface do not match LAN route traffic; rules by address
+or by LAN interface still do. To undo, set **Ingress** back to `userspace` and
+**LAN route** to `off`. Details: [Kernel WireGuard ingress](#kernel-wireguard-ingress-xray-and-sing-box).
+
 ## How it works
 
 ```
@@ -64,60 +87,6 @@ active core over loopback. The core terminates that inner tunnel and forwards
 everything through the selected proxy or AWG outbound. Proxy-link modes need no
 remote WireGuard server; AWG mode connects to the remote AmneziaWG peer in the
 selected profile.
-
-## Kernel WireGuard ingress (Xray and sing-box)
-
-For Xray and sing-box links and Xray JSON profiles, the gateway's kernel can
-terminate the UniFi VPN Client's WireGuard instead of the core. This mode is off
-by default: turn it on in `proxy` →
-WireGuard settings → Ingress (`kernel`). Xray's own WireGuard
-decrypts in userspace, one packet at a time: on a UCG-Ultra that held the tunnel
-near 35 Mbit/s while the proxy outbound alone reached ~350 Mbit/s. On the same
-gateway, the kernel path measured ~180 Mbit/s at half the CPU.
-
-The kernel WireGuard device uses the same port, keys and MTU, so nothing changes
-in the UniFi VPN Client. It lives in a private network namespace; decrypted
-traffic leaves through a veth pair, and TPROXY hands every TCP and UDP connection
-to the core, which routes it exactly as before (same inbound tag; Xray keeps its
-sniffing). sing-box runs a copy of its config with a `tproxy` inbound in place of
-its WireGuard endpoint. AmneziaWG profiles keep their own WireGuard.
-
-- **Fallback:** if any setup step fails, or the core does not come up on this
-  path (a failed health check after a restart, or three failures in a row), the
-  service runs the core's own WireGuard instead. **Check status** shows the path in use
-  and why; **Restart** tries the kernel path again.
-- **Switch:** `proxy` → WireGuard settings → Ingress (`kernel` or `userspace`).
-- **Firewall rewrites:** if the UniFi controller rewrites the firewall or routing
-  rules, the guard timer restores them within 30 seconds.
-- **UDP replies from ports the gateway listens on:** the core answers transparent UDP
-  from the remote address and port, which fails for ports the gateway itself holds
-  (UniFi's STUN on 3478, for example). Those replies are lost; **Check status**
-  lists the ports. TCP is unaffected.
-- **Privilege:** only in this mode, the core gets `CAP_NET_RAW`, which
-  transparent sockets require, and `CAP_NET_BIND_SERVICE`, so it can answer UDP
-  from remote ports below 1024 (DNS, QUIC).
-- **Private addresses:** as with Xray's WireGuard inbound, direct (freedom) routes
-  refuse private and loopback targets for tunnel clients. sing-box configs have
-  no direct route: everything goes to the proxy.
-- **LAN route (off by default; needs the kernel ingress):** in the menu under WireGuard settings. LAN traffic that a Policy Table route sends to this
-  VPN Client is routed into a second proxy-unifi veth pair instead of being
-  encrypted, and
-  reaches the core without both WireGuard passes, in full-size packets. UniFi still processes it first: its
-  marking, NAT (DNS interception, hotspot), its other routing tables, and its
-  FORWARD firewall. The firewall sees `pu-lr0` instead of `wgclt` as the egress
-  interface, so rules written for the VPN zone's interface do not match; rules by
-  address or by LAN interface still do. Only replies to connections the gateway
-  forwarded into the pair come back from it, and UniFi's FORWARD chain (its
-  threat blocklists included) decides on them as on replies from `wgclt`. Traffic the gateway itself sends
-  through the VPN client (such as UniFi's DNS forwarder for it) takes the pair
-  too, and only its replies reach the gateway. **Check status** shows `lan route` with how many TCP connections
-  UniFi's firewall let through; it reports `blocked` if strict reverse-path
-  filtering (`rp_filter=1`) rules the mode out.
-- **Measure:** the third line of the **Speed test** tests the full tunnel through the
-  gateway's own VPN Client.
-- **Installing an older version:** versions without this mode cannot remove it,
-  and it would keep the WireGuard port. Run `systemctl stop proxy-unifi` first
-  (or reboot after installing).
 
 ## Compatibility
 
@@ -214,6 +183,91 @@ Older Shadowsocks links use an AEAD cipher: `aes-128-gcm`, `aes-256-gcm`,
 listed: they do not protect the traffic against tampering. Outline keys work;
 one with a salt `prefix` is refused, since neither core supports it.
 
+## AmneziaWG profiles
+
+The second menu block manages standalone AmneziaWG 1.5, 2.0, 3.0, and 3.1 client
+configurations. Choose **Create a new profile**, enter a display name, paste the
+configuration into the editor, and save (in `nano`: `Ctrl+X`, `Y`, `Enter`). Saved profiles
+can be listed, selected and activated, edited, renamed, or deleted; `*` marks the
+active profile. Cyrillic, CJK text, and emoji are preserved, with a display-only
+fallback for limited UniFi SSH terminals. The editor is `nano` when the gateway
+has it, otherwise `vi`, which UniFi OS ships; the menu says how to save in it.
+
+AWG runs entirely in userspace. It does not create a kernel interface, change
+gateway policy routes, require `/dev/net/tun`, or replace the persistent UniFi
+WireGuard client. Selecting an AWG profile therefore needs no change in the UniFi
+UI. The AWG core is downloaded on first activation and is pinned to the project
+release and an architecture-specific SHA-256 digest embedded in proxy-unifi.
+
+The importer accepts AWG obfuscation fields `Jc`, `Jmin`, `Jmax`, `S1-S4`,
+`H1-H4`, and `I1-I5`, including AWG 2.0 header ranges and CPS packet templates,
+plus the AWG 3.0 fields `HeaderProtectionKey`, `ContentPaddingAddition`,
+`RekeyAfterTime`, `RekeyTimeout`, `RejectAfterTime`, `KeepaliveTimeout`, and
+`MaxHandshakeAttempts`, and the AWG 3.1 flags `RandomTrailers` and `DisableCookies`.
+AWG 3.x settings must match the server. A server with `HeaderProtectionKey` accepts
+only AWG 3.x clients, and header protection requires `S1-S4` to be at least 12.
+A `PersistentKeepalive` range such as `20-30` uses its lower bound, and the
+kernel-module peer switch `AdvancedSecurity = on` is accepted.
+Multiple peers, IPv4/IPv6 addresses, preshared keys, and keepalives are supported.
+Unsafe `wg-quick` hooks and routing commands are rejected. A profile's client-side
+`ListenPort` is retained in its saved source but omitted from the outbound runtime
+to avoid opening an unnecessary UDP listener. Profile DNS is shown for reference;
+the DNS advertised to UniFi remains the global value under **WireGuard settings**.
+
+## Kernel WireGuard ingress (Xray and sing-box)
+
+For Xray and sing-box links and Xray JSON profiles, the gateway's kernel can
+terminate the UniFi VPN Client's WireGuard instead of the core. This mode is off
+by default: turn it on in `proxy` →
+WireGuard settings → Ingress (`kernel`). Xray's own WireGuard
+decrypts in userspace, one packet at a time: on a UCG-Ultra that held the tunnel
+near 35 Mbit/s while the proxy outbound alone reached ~350 Mbit/s. On the same
+gateway, the kernel path measured ~180 Mbit/s at half the CPU.
+
+The kernel WireGuard device uses the same port, keys and MTU, so nothing changes
+in the UniFi VPN Client. It lives in a private network namespace; decrypted
+traffic leaves through a veth pair, and TPROXY hands every TCP and UDP connection
+to the core, which routes it exactly as before (same inbound tag; Xray keeps its
+sniffing). sing-box runs a copy of its config with a `tproxy` inbound in place of
+its WireGuard endpoint. AmneziaWG profiles keep their own WireGuard.
+
+- **Fallback:** if any setup step fails, or the core does not come up on this
+  path (a failed health check after a restart, or three failures in a row), the
+  service runs the core's own WireGuard instead. **Check status** shows the path in use
+  and why; **Restart** tries the kernel path again.
+- **Switch:** `proxy` → WireGuard settings → Ingress (`kernel` or `userspace`).
+- **Firewall rewrites:** if the UniFi controller rewrites the firewall or routing
+  rules, the guard timer restores them within 30 seconds.
+- **UDP replies from ports the gateway listens on:** the core answers transparent UDP
+  from the remote address and port, which fails for ports the gateway itself holds
+  (UniFi's STUN on 3478, for example). Those replies are lost; **Check status**
+  lists the ports. TCP is unaffected.
+- **Privilege:** only in this mode, the core gets `CAP_NET_RAW`, which
+  transparent sockets require, and `CAP_NET_BIND_SERVICE`, so it can answer UDP
+  from remote ports below 1024 (DNS, QUIC).
+- **Private addresses:** as with Xray's WireGuard inbound, direct (freedom) routes
+  refuse private and loopback targets for tunnel clients. sing-box configs have
+  no direct route: everything goes to the proxy.
+- **LAN route (off by default; needs the kernel ingress):** in the menu under WireGuard settings. LAN traffic that a Policy Table route sends to this
+  VPN Client is routed into a second proxy-unifi veth pair instead of being
+  encrypted, and
+  reaches the core without both WireGuard passes, in full-size packets. UniFi still processes it first: its
+  marking, NAT (DNS interception, hotspot), its other routing tables, and its
+  FORWARD firewall. The firewall sees `pu-lr0` instead of `wgclt` as the egress
+  interface, so rules written for the VPN zone's interface do not match; rules by
+  address or by LAN interface still do. Only replies to connections the gateway
+  forwarded into the pair come back from it, and UniFi's FORWARD chain (its
+  threat blocklists included) decides on them as on replies from `wgclt`. Traffic the gateway itself sends
+  through the VPN client (such as UniFi's DNS forwarder for it) takes the pair
+  too, and only its replies reach the gateway. **Check status** shows `lan route` with how many TCP connections
+  UniFi's firewall let through; it reports `blocked` if strict reverse-path
+  filtering (`rp_filter=1`) rules the mode out.
+- **Measure:** the third line of the **Speed test** tests the full tunnel through the
+  gateway's own VPN Client.
+- **Installing an older version:** versions without this mode cannot remove it,
+  and it would keep the WireGuard port. Run `systemctl stop proxy-unifi` first
+  (or reboot after installing).
+
 ## Subscriptions and JSON pools
 
 The Subscriptions menu keeps up to 20 HTTPS subscriptions at once, each with its
@@ -283,37 +337,6 @@ first and then turns fallback off; the pool is kept. If the problem is between
 UniFi and the core rather than the node, the watchdog does not switch and
 **Check status** says so. Every switch is logged (**View logs**) and shown as "Last
 switch" in the menu.
-
-## AmneziaWG profiles
-
-The second menu block manages standalone AmneziaWG 1.5, 2.0, 3.0, and 3.1 client
-configurations. Choose **Create a new profile**, enter a display name, paste the
-configuration into the editor, and save (in `nano`: `Ctrl+X`, `Y`, `Enter`). Saved profiles
-can be listed, selected and activated, edited, renamed, or deleted; `*` marks the
-active profile. Cyrillic, CJK text, and emoji are preserved, with a display-only
-fallback for limited UniFi SSH terminals. The editor is `nano` when the gateway
-has it, otherwise `vi`, which UniFi OS ships; the menu says how to save in it.
-
-AWG runs entirely in userspace. It does not create a kernel interface, change
-gateway policy routes, require `/dev/net/tun`, or replace the persistent UniFi
-WireGuard client. Selecting an AWG profile therefore needs no change in the UniFi
-UI. The AWG core is downloaded on first activation and is pinned to the project
-release and an architecture-specific SHA-256 digest embedded in proxy-unifi.
-
-The importer accepts AWG obfuscation fields `Jc`, `Jmin`, `Jmax`, `S1-S4`,
-`H1-H4`, and `I1-I5`, including AWG 2.0 header ranges and CPS packet templates,
-plus the AWG 3.0 fields `HeaderProtectionKey`, `ContentPaddingAddition`,
-`RekeyAfterTime`, `RekeyTimeout`, `RejectAfterTime`, `KeepaliveTimeout`, and
-`MaxHandshakeAttempts`, and the AWG 3.1 flags `RandomTrailers` and `DisableCookies`.
-AWG 3.x settings must match the server. A server with `HeaderProtectionKey` accepts
-only AWG 3.x clients, and header protection requires `S1-S4` to be at least 12.
-A `PersistentKeepalive` range such as `20-30` uses its lower bound, and the
-kernel-module peer switch `AdvancedSecurity = on` is accepted.
-Multiple peers, IPv4/IPv6 addresses, preshared keys, and keepalives are supported.
-Unsafe `wg-quick` hooks and routing commands are rejected. A profile's client-side
-`ListenPort` is retained in its saved source but omitted from the outbound runtime
-to avoid opening an unnecessary UDP listener. Profile DNS is shown for reference;
-the DNS advertised to UniFi remains the global value under **WireGuard settings**.
 
 ## Usage
 
