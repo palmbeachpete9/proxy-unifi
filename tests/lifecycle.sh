@@ -840,6 +840,12 @@ cp "$T/root/etc/fallback.json" "$T/pool.before"
 printf '3\n1\nx\n\n\n0\n' | menu_input >/dev/null 2>&1
 printf '3\n1\n2\n2\n9\n\n\n0\n' | menu_input >/dev/null 2>&1
 cmp "$T/pool.before" "$T/root/etc/fallback.json"
+# [Y/n] answers: "No" in any case is no (same pool, return off, fallback stays off)
+printf '3\n1\n2\n2\n1\n\n2\nNo\nNO\n\n0\n' | menu_input >/dev/null 2>&1
+grep -q '^FB_RETURN="off"' "$T/root/etc/settings.env"
+grep -q '^FALLBACK="off"' "$T/root/etc/settings.env"
+printf '3\n6\n\n0\n' | menu_input >/dev/null 2>&1      # return on again
+grep -q '^FB_RETURN="on"' "$T/root/etc/settings.env"
 # reorder, remove, add, timing, return, test
 printf '3\n4\n2 1\n\n0\n' | menu_input >/dev/null 2>&1
 python3 -c 'import json,sys; n=json.load(open(sys.argv[1]))["nodes"]; assert [e["meta"]["label"] for e in n]==["two-a","two-b"], n' "$T/root/etc/fallback.json"
