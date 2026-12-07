@@ -3651,15 +3651,23 @@ menu_wg_settings() {
            if [ -n "${_v:-}" ]; then locked_call cmd_set mtu "$_v"; else c_ylw "Unchanged."; fi ;;
         3) printf 'Tunnel DNS (comma-separated, empty to reset to 8.8.8.8) [%s]: ' "$INNER_DNS"; read -r _v || true
            locked_call cmd_set dns "${_v:-}" ;;
-        4) echo "kernel:    the gateway's kernel WireGuard hands connections to the core (fast)."
-           echo "userspace: the core's own WireGuard (slower; the fallback if kernel setup fails)."
-           printf 'WireGuard ingress, kernel or userspace [%s]: ' "$INGRESS"; read -r _v || true
-           if [ -n "${_v:-}" ]; then locked_call cmd_set ingress "$_v"; else c_ylw "Unchanged."; fi ;;
-        5) echo "on:  Policy Table traffic to the VPN client is routed to the core without WireGuard"
-           echo "     (kernel ingress only; UniFi's firewall sees pu-lr0 as its egress interface)."
-           echo "off: that traffic is encrypted into the WireGuard tunnel as before."
-           printf 'LAN route, on or off [%s]: ' "$LAN_ROUTE"; read -r _v || true
-           if [ -n "${_v:-}" ]; then locked_call cmd_set lan-route "$_v"; else c_ylw "Unchanged."; fi ;;
+        4) echo "WireGuard ingress (currently: $INGRESS):"
+           echo "  1. kernel     - the gateway's kernel WireGuard hands connections to the core (fast)"
+           echo "  2. userspace  - the core's own WireGuard (slower; the fallback if kernel setup fails)"
+           printf 'Choice [Enter = unchanged]: '; read -r _v || true
+           case "${_v:-}" in
+               1) locked_call cmd_set ingress kernel ;; 2) locked_call cmd_set ingress userspace ;;
+               "") c_ylw "Unchanged." ;; *) c_red "invalid choice" ;;
+           esac ;;
+        5) echo "LAN route (currently: $LAN_ROUTE):"
+           echo "  1. on   - Policy Table traffic to the VPN client reaches the core without WireGuard"
+           echo "            (kernel ingress only; UniFi's firewall sees pu-lr0 as its egress interface)"
+           echo "  2. off  - that traffic is encrypted into the WireGuard tunnel as before"
+           printf 'Choice [Enter = unchanged]: '; read -r _v || true
+           case "${_v:-}" in
+               1) locked_call cmd_set lan-route on ;; 2) locked_call cmd_set lan-route off ;;
+               "") c_ylw "Unchanged." ;; *) c_red "invalid choice" ;;
+           esac ;;
         6) printf 'Keepalive seconds the UniFi VPN client sends (0 = off) [%s]: ' "$WG_KEEPALIVE"; read -r _v || true
            if [ -n "${_v:-}" ]; then locked_call cmd_set keepalive "$_v"; else c_ylw "Unchanged."; fi ;;
         7) printf 'Core log level, debug|info|warning|error|none [%s]: ' "$LOGLEVEL"; read -r _v || true

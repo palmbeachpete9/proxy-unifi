@@ -236,8 +236,8 @@ printf '1\n%s\n\n0\n' "$LINK" | menu_input >/dev/null
 grep -q '^INGRESS="userspace"$' "$T/root/etc/settings.env"
 grep -q '^LAN_ROUTE="off"$' "$T/root/etc/settings.env"
 grep -q '^ExecStart=.*/xray run -config [^ ]*/config.json$' "$T/proxy-unifi.service"
-printf '9\n4\nkernel\n\n0\n' | menu_input >/dev/null
-printf '9\n5\non\n\n0\n' | menu_input >/dev/null
+printf '9\n4\n1\n\n0\n' | menu_input >/dev/null
+printf '9\n5\n1\n\n0\n' | menu_input >/dev/null
 grep -q '^INGRESS="kernel"$' "$T/root/etc/settings.env"
 grep -q '^LAN_ROUTE="on"$' "$T/root/etc/settings.env"
 [ -s "$T/root/etc/link.txt" ] || exit 1
@@ -266,16 +266,18 @@ if menu_status 2>/dev/null | grep -q '^service:   active'; then exit 1; fi
 grep -q '"port": 51822' "$T/root/etc/config.json"
 
 # The ingress setting switches the unit between both paths and rejects others.
-printf '9\n4\nuserspace\n\n0\n' | menu_input >/dev/null
+printf '9\n4\n2\n\n0\n' | menu_input >/dev/null
 grep -q '^INGRESS="userspace"$' "$T/root/etc/settings.env"
 grep -q '^ExecStart=.*/xray run -config [^ ]*/config.json$' "$T/proxy-unifi.service"
 grep -q '^ExecStartPre=-+.*/proxy-unifi _ingress-down$' "$T/proxy-unifi.service"
 grep -q '^AmbientCapabilities=$' "$T/proxy-unifi.service"
 menu_status | grep -q "^ingress:   userspace (Xray's own WireGuard, as configured)$"
-printf '9\n4\nfast\n\n0\n' | menu_input > "$T/ingress.out" 2>&1
-grep -q 'ingress must be kernel|userspace' "$T/ingress.out"
+printf '9\n4\n3\n\n0\n' | menu_input > "$T/ingress.out" 2>&1
+grep -q 'invalid choice' "$T/ingress.out"
 grep -q '^INGRESS="userspace"$' "$T/root/etc/settings.env"
-printf '9\n4\nkernel\n\n0\n' | menu_input >/dev/null
+printf '9\n4\n1\n\n0\n' | menu_input >/dev/null
+grep -q '^INGRESS="kernel"$' "$T/root/etc/settings.env"
+printf '9\n4\n\n\n0\n' | menu_input >/dev/null     # Enter keeps the setting
 grep -q '^INGRESS="kernel"$' "$T/root/etc/settings.env"
 grep -q '^ExecStartPre=+.*/proxy-unifi _ingress-up$' "$T/proxy-unifi.service"
 if menu_status 2>/dev/null | grep -q '^service:   active'; then exit 1; fi
@@ -283,13 +285,13 @@ if menu_status 2>/dev/null | grep -q '^service:   active'; then exit 1; fi
 # LAN route mode is a persisted on/off setting, from the menu and the CLI, also
 # while the service runs.
 svc start
-printf '9\n5\non\n\n0\n' | menu_input >/dev/null
+printf '9\n5\n1\n\n0\n' | menu_input >/dev/null
 grep -q '^LAN_ROUTE="on"$' "$T/root/etc/settings.env"
 menu_status | grep -q '^lan route: on, inactive until kernel WireGuard ingress runs$'
-printf '9\n5\nmaybe\n\n0\n' | menu_input > "$T/lan-route.out" 2>&1
-grep -q 'lan-route must be on|off' "$T/lan-route.out"
+printf '9\n5\n3\n\n0\n' | menu_input > "$T/lan-route.out" 2>&1
+grep -q 'invalid choice' "$T/lan-route.out"
 grep -q '^LAN_ROUTE="on"$' "$T/root/etc/settings.env"
-printf '9\n5\noff\n\n0\n' | menu_input >/dev/null
+printf '9\n5\n2\n\n0\n' | menu_input >/dev/null
 grep -q '^LAN_ROUTE="off"$' "$T/root/etc/settings.env"
 if menu_status | grep -q '^lan route:'; then exit 1; fi
 svc stop
