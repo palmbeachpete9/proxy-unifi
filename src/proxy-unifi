@@ -3621,7 +3621,7 @@ cmd_menu() {
         fi
         case "$sel" in
             0)  exit 0 ;;
-            1)  ( cleanup_traps; fallback_confirm_manual || exit 0
+            1)  ( cleanup_traps; clear_screen; fallback_confirm_manual || exit 0
                   printf 'Paste proxy link (vless/vmess/trojan/ss/hysteria2/tuic): '; read -r _l || true
                   if [ -n "${_l:-}" ]; then locked_call cmd_import "$_l"; else c_ylw "No link entered."; fi ) ;;
             2)  ( cleanup_traps; clear_screen; menu_sub ) ;;
