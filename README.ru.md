@@ -28,7 +28,7 @@ proxy-unifi закрывает этот пробел **без** изменени
 Подключитесь к шлюзу по SSH под пользователем `root` и выполните:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/palmbeachpete9/proxy-unifi/experimental/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/palmbeachpete9/proxy-unifi/main/install.sh | sh
 ```
 
 После завершения установки запустите `proxy`, чтобы открыть меню управления:
@@ -68,8 +68,10 @@ AmneziaWG из выбранного профиля.
 
 ## Kernel WireGuard ingress (Xray и sing-box)
 
-Для ссылок Xray и sing-box и JSON-профилей Xray WireGuard от UniFi VPN Client по
-умолчанию завершает ядро Linux шлюза, а не прокси-ядро. Собственный WireGuard Xray расшифровывает
+Для ссылок Xray и sing-box и JSON-профилей Xray WireGuard от UniFi VPN Client
+может завершать ядро Linux шлюза, а не прокси-ядро. В `main` этот режим выключен
+(в `experimental` он включён по умолчанию): включается в `proxy` → настройки
+WireGuard → Ingress (`kernel`). Собственный WireGuard Xray расшифровывает
 трафик в userspace по одному пакету: на UCG-Ultra это держало туннель около
 35 Мбит/с, хотя сам прокси-исход давал ~350 Мбит/с. На том же шлюзе путь через
 ядро показал ~180 Мбит/с при вдвое меньшей загрузке CPU.
@@ -99,7 +101,7 @@ TCP- и UDP-соединение прокси-ядру, которое марш�
 - **Частные адреса:** как и с WireGuard inbound Xray, прямые маршруты (freedom)
   не пропускают клиентов туннеля к частным и loopback-адресам. В конфигах sing-box
   прямых маршрутов нет: всё идёт в прокси.
-- **LAN route (по умолчанию включено):** в меню настроек WireGuard. Трафик LAN, который маршрут Policy Table отправляет
+- **LAN route (по умолчанию выключено; нужен ingress через ядро):** в меню настроек WireGuard. Трафик LAN, который маршрут Policy Table отправляет
   в этот VPN Client, маршрутизируется во вторую пару veth proxy-unifi вместо
   шифрования и
   попадает в прокси-ядро без обоих проходов WireGuard, пакетами полного размера. UniFi всё равно сначала
@@ -382,7 +384,7 @@ proxy-unifi ставится через 24 часа после того, как 
 установки делает то же вручную:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/palmbeachpete9/proxy-unifi/experimental/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/palmbeachpete9/proxy-unifi/main/install.sh | sh
 ```
 
 При удалённой установке все файлы одного запуска привязываются к одному
