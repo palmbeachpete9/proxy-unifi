@@ -3486,6 +3486,8 @@ EOF
 # Interactive menu (shown when `proxy` is run with no arguments)
 # --------------------------------------------------------------------------
 pause() { printf '\n'; printf 'Press Enter to return to the menu...'; read -r _ || true; }
+# Home and erase the screen, keeping the terminal's scrollback (clear drops it).
+clear_screen() { printf '\033[H\033[2J'; }
 
 print_menu() {
     load_settings
@@ -3622,18 +3624,18 @@ cmd_menu() {
             1)  ( cleanup_traps; fallback_confirm_manual || exit 0
                   printf 'Paste proxy link (vless/vmess/trojan/ss/hysteria2/tuic): '; read -r _l || true
                   if [ -n "${_l:-}" ]; then locked_call cmd_import "$_l"; else c_ylw "No link entered."; fi ) ;;
-            2)  ( cleanup_traps; menu_sub ) ;;
-            3)  ( cleanup_traps; menu_fallback ) ;;
-            4)  ( cleanup_traps; menu_awg ) ;;
+            2)  ( cleanup_traps; clear_screen; menu_sub ) ;;
+            3)  ( cleanup_traps; clear_screen; menu_fallback ) ;;
+            4)  ( cleanup_traps; clear_screen; menu_awg ) ;;
             5)  ( cleanup_traps; menu_import_json ) ;;
             6)  ( cleanup_traps; cmd_config ) ;;
             7)  ( cleanup_traps; cmd_wg_config ) ;;
             8)  ( cleanup_traps; printf 'Regenerate keys? This breaks the current UniFi VPN Client until you re-paste the new config. [y/N]: '
                   read -r _c || true
                   if [ "${_c:-}" = "y" ]; then locked_call cmd_regen_keys; else c_ylw "Cancelled."; fi ) ;;
-            9)  ( cleanup_traps; menu_wg_settings ) ;;
+            9)  ( cleanup_traps; clear_screen; menu_wg_settings ) ;;
             10) ( cleanup_traps; cmd_ping ) ;;
-            11) ( cleanup_traps; menu_set_ping ) ;;
+            11) ( cleanup_traps; clear_screen; menu_set_ping ) ;;
             12) ( cleanup_traps; locked_call menu_start ) ;;
             13) ( cleanup_traps; locked_call menu_stop ) ;;
             14) ( cleanup_traps; locked_call menu_restart ) ;;
@@ -3644,7 +3646,7 @@ cmd_menu() {
             17) ( cleanup_traps; locked_call menu_autostart enable ) ;;
             18) ( cleanup_traps; locked_call menu_autostart disable ) ;;
             19) ( cleanup_traps; menu_bench ) ;;
-            20) ( cleanup_traps; menu_updates ) || { [ $? != 10 ] || { c_grn "proxy-unifi was updated: run 'proxy' again."; exit 0; }; } ;;
+            20) ( cleanup_traps; clear_screen; menu_updates ) || { [ $? != 10 ] || { c_grn "proxy-unifi was updated: run 'proxy' again."; exit 0; }; } ;;
             21) printf 'Really uninstall the service + boot hook? [y/N]: '; read -r _c || true
                 if [ "${_c:-}" = "y" ]; then ( cleanup_traps; locked_call cmd_uninstall ); pause; exit 0; else c_ylw "Cancelled."; fi ;;
             *)  c_red "Invalid selection." ;;
