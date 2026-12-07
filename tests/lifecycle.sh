@@ -657,6 +657,33 @@ wait "$_rp" || true
 cp "$T/mksub.real" "$T/root/bin/mksub.py"
 [ "$(hash_file "$T/root/etc/subscription/2/catalog.json")" = "$CAT2_HASH" ]
 printf 'https://two.example/s' > "$T/root/etc/subscription/2/url.txt"
+# Two refreshes overlap: the older one, finishing last, neither replaces the
+# newer catalog nor marks the newer success as a failure.
+cp "$T/root/etc/subscription/2/catalog.json" "$T/cat2.json"
+for _late in 'sys.stdout.write(open("'"$T"'/other-catalog.json").read())' 'sys.exit("mksub: error: late")'; do
+    rm -f "$T/fetching"
+    cat > "$T/root/bin/mksub.py" <<PY
+import os, runpy, sys, time
+if sys.argv[1:2] == ["fetch"]:
+    if os.path.exists("$T/fetching"):
+        sys.stdout.write(open("$T/cat2.json").read())
+        sys.exit(0)
+    open("$T/fetching", "w").close()
+    time.sleep(3)
+    $_late
+    sys.exit(0)
+sys.argv[0] = "$T/mksub.real"
+runpy.run_path("$T/mksub.real", run_name="__main__")
+PY
+    run_cli sub-refresh-auto >/dev/null 2>&1 &
+    _rp=$!; _i=0
+    while [ ! -e "$T/fetching" ] && [ "$_i" -lt 200 ]; do _i=$((_i + 1)); sleep 0.05; done
+    run_cli sub-refresh-auto >/dev/null 2>&1
+    wait "$_rp" || true
+    [ "$(hash_file "$T/root/etc/subscription/2/catalog.json")" = "$CAT2_HASH" ]
+    grep -q '^ok ' "$T/root/etc/subscription/2/status"
+done
+cp "$T/mksub.real" "$T/root/bin/mksub.py"
 # A subscription removed while the refresh runs is skipped; the ones after it
 # are still refreshed.
 mkdir -p "$T/root/etc/subscription/3" "$T/root/etc/subscription/4"

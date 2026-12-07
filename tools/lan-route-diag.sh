@@ -29,23 +29,33 @@ lsmod 2>/dev/null | awk 'NR > 1 && tolower($1) ~ /sfe|ecm|nss|flow|hnat|ppe|fast
 
 say "gateway's own downloads, 10 MB each (Mbit/s)"
 MARK="$(ip rule show | awk -v t="$TABLE" '$NF == t && /fwmark/ { for (i = 1; i <= NF; i++) if ($i == "fwmark") { split($(i + 1), a, "/"); print a[1]; exit } }')"
-printf 'WAN directly:       '; curl -q -4so /dev/null --noproxy '*' --max-time 30 -w '%{speed_download}\n' "$URL" | awk '{ printf "%.0f\n", $1 * 8 / 1e6 }'
-printf 'WireGuard (wgclt):  '; curl -q -4so /dev/null --noproxy '*' --max-time 30 -w '%{speed_download}\n' \
-    --interface "$(ip route show table "$TABLE" | awk '/^default dev/ { print $3; exit }')" "$URL" | awk '{ printf "%.0f\n", $1 * 8 / 1e6 }'
+# An error page must not pass for a speed.
+mbit() { awk '$1 == 200 { printf "%.0f\n", $2 * 8 / 1e6; next } { print "FAILED: HTTP " $1 }'; }
+printf 'WAN directly:       '; curl -q -4so /dev/null --noproxy '*' --max-time 30 -w '%{http_code} %{speed_download}\n' "$URL" | mbit
+printf 'WireGuard (wgclt):  '; curl -q -4so /dev/null --noproxy '*' --max-time 30 -w '%{http_code} %{speed_download}\n' \
+    --interface "$(ip route show table "$TABLE" | awk '/^default dev/ { print $3; exit }')" "$URL" | mbit
 printf 'LAN route pair:     '; [ -n "$MARK" ] || MARK="none"; python3 - "$URL" "$MARK" <<'PY'
 import socket, ssl, sys, time, urllib.parse
 url = urllib.parse.urlsplit(sys.argv[1])
+deadline = time.time() + 30   # the whole download, like curl's --max-time
 try:
     raw = socket.socket(); raw.setsockopt(socket.SOL_SOCKET, 36, int(sys.argv[2], 16)); raw.settimeout(30)  # SO_MARK
-    raw.connect((url.hostname, 443))
+    raw.connect((url.hostname, url.port or 443))
     s = ssl.create_default_context().wrap_socket(raw, server_hostname=url.hostname)
-    s.sendall(("GET %s?%s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n" % (url.path, url.query, url.hostname)).encode())
-    start, total = time.time(), 0
+    s.sendall(("GET %s?%s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n" % (url.path, url.query, url.netloc)).encode())
+    start, total, head = time.time(), 0, b""
     while True:
+        if time.time() > deadline:
+            raise TimeoutError("over 30 s")
+        s.settimeout(max(0.1, deadline - time.time()))
         chunk = s.recv(65536)
         if not chunk:
             break
         total += len(chunk)
+        head = head or chunk
+    code = (head.split(b" ", 2) + [b"", b""])[1].decode("ascii", "replace")
+    if code != "200":
+        raise ValueError("HTTP %s" % (code or "no response"))
     print("%.0f" % (total * 8 / 1e6 / (time.time() - start)))
 except (OSError, ValueError) as error:
     print("FAILED: %s" % error)
