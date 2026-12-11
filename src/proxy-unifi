@@ -1775,8 +1775,8 @@ gw_routes_status() {
         _gs_dev="$(ip -4 route show table "$GW_TABLE" 2>/dev/null | awk '
             { for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }')"
         [ -n "$_gs_dev" ] || _gs_dev="proxy down"
-        if [ "$GW_ROUTES_FAIL_CLOSED" = on ]; then _gs_down=blocked; else _gs_down="normal internet"; fi
-        echo "unifi updates: via $_gs_dev (when down: $_gs_down), $(printf '%s\n' "$GW_ROUTES_DOMAINS" | tr ',' '\n' | wc -l | tr -d ' ') domains, $(_gw_pins | awk '{ print $1 }' | sort -u | wc -l | tr -d ' ') addresses pinned in $GW_HOSTS"
+        if [ "$GW_ROUTES_FAIL_CLOSED" = on ]; then _gs_down=blocked; else _gs_down="direct WAN path via ISP"; fi
+        echo "unifi updates: via $_gs_dev (when tunnel is offline: $_gs_down), $(printf '%s\n' "$GW_ROUTES_DOMAINS" | tr ',' '\n' | wc -l | tr -d ' ') domains, $(_gw_pins | awk '{ print $1 }' | sort -u | wc -l | tr -d ' ') addresses pinned in $GW_HOSTS"
         _gs_other="$(awk -v tag="$GW_HOSTS_TAG" -v list=",$GW_ROUTES_DOMAINS," '
             !index($0, tag) { sub(/#.*/, ""); for (i = 2; i <= NF; i++) if (index(list, "," tolower($i) ",")) print tolower($i) }' \
             "$GW_HOSTS" 2>/dev/null | sort -u | paste -sd, -)"
@@ -3343,7 +3343,7 @@ menu_gw_routes() {
     echo "UniFi OS & Applications updates:"
     echo "Sends traffic to Ubiquiti Firmware update endpoints through the tunnel by modifying gateway routing."
     echo
-    echo " 1. On / Off                         (current: $GW_ROUTES)"
+    echo " 1. On / Off                         (currently: $GW_ROUTES)"
     echo " 2. Domains                          ($(printf '%s\n' "$GW_ROUTES_DOMAINS" | tr ',' '\n' | wc -l | tr -d ' ') in the list)"
     echo " 3. Behaviour when tunnel is offline (currently: $_mg_down)"
     echo " 0. Back"
@@ -3359,7 +3359,7 @@ menu_gw_routes() {
                0) : ;; "") c_ylw "Unchanged." ;; *) c_red "invalid choice" ;;
            esac ;;
         2) menu_gw_domains ;;
-        3) echo "While the proxy is down, connections to these domains:"
+        3) echo "While the tunnel is offline, connections to these domains:"
            echo " 1. Use the direct WAN path via ISP"
            echo " 2. Are blocked"
            echo " 0. Back"

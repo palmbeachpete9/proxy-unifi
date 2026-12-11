@@ -592,6 +592,8 @@ printf '20\n6\n3\n0\n\n0\n' | menu_input > "$T/gw.out" 2>&1
 grep -q 'Sends traffic to Ubiquiti Firmware update endpoints through the tunnel by modifying gateway routing.' "$T/gw.out"
 grep -q '^ 3. Behaviour when tunnel is offline (currently: direct WAN path via ISP)$' "$T/gw.out"
 grep -q '^ 1. Use the direct WAN path via ISP$' "$T/gw.out"
+grep -q '^While the tunnel is offline, connections to these domains:$' "$T/gw.out"
+grep -q '^ 1. On / Off  *(currently: off)$' "$T/gw.out"
 printf '20\n6\n3\n2\n\n0\n' | menu_input >/dev/null 2>&1
 printf '20\n6\n0\n\n0\n' | menu_input > "$T/gw.out" 2>&1
 grep -q '(currently: blocked)$' "$T/gw.out"
