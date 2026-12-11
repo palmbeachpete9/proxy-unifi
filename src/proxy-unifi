@@ -378,6 +378,28 @@ ensure_run_dir() {
     chmod 700 "$RUN_DIR"
 }
 
+# A process's start time (clock ticks since boot, field 22 of its stat; the
+# name before it may hold spaces). With the id it names one process: an id
+# reused after a reboot or within one boot starts at another time.
+PROC_DIR=/proc
+proc_start() {   # <pid>
+    [ -r "$PROC_DIR/$1/stat" ] || return 1
+    awk '{ sub(/^.*\) /, ""); print $20; exit }' "$PROC_DIR/$1/stat" 2>/dev/null
+}
+
+# 0: the lock's owner still runs; 1: it is gone (or its id now names another
+# process); 2: the lock is not initialized yet. The start time sits in its own
+# file so versions that read only "pid" keep reading it.
+lock_owner_alive() {   # <lock dir>
+    _la_pid="$(cat "$1/pid" 2>/dev/null || true)"
+    case "$_la_pid" in ""|*[!0-9]*) return 2 ;; esac
+    kill -0 "$_la_pid" 2>/dev/null || return 1
+    _la_want="$(cat "$1/start" 2>/dev/null || true)"
+    [ -n "$_la_want" ] || return 0
+    _la_have="$(proc_start "$_la_pid")" || return 0
+    [ "$_la_have" = "$_la_want" ]
+}
+
 acquire_lock() {
     [ "$LOCK_HELD" = 1 ] && return 0
     # POSIX shells keep $$ unchanged in (...) subshells, so a menu action reads
@@ -391,8 +413,8 @@ acquire_lock() {
     _uninitialized=0
     while ! mkdir "$LOCK_DIR" 2>/dev/null; do
         _owner="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
-        case "$_owner" in ""|*[!0-9]*) _owner="" ;; esac
-        if [ -z "$_owner" ]; then
+        lock_owner_alive "$LOCK_DIR" && _la=0 || _la=$?
+        if [ "$_la" = 2 ]; then
             # Another process may be between mkdir and writing pid. Give it a
             # short initialization window before treating an empty lock as stale.
             _uninitialized=$((_uninitialized + 1))
@@ -400,21 +422,25 @@ acquire_lock() {
                 sleep 0.2 2>/dev/null || sleep 1
                 continue
             fi
-            rm -rf "$LOCK_DIR" 2>/dev/null || true
-            _uninitialized=0
-            continue
         fi
         _uninitialized=0
-        if ! kill -0 "$_owner" 2>/dev/null; then
-            rm -rf "$LOCK_DIR" 2>/dev/null || true
+        if [ "$_la" != 0 ]; then
+            # Remove only the stale lock judged above, not one another waiter
+            # took meanwhile. ponytail: the check and the removal are two steps;
+            # flock would close the gap, but versions before this one would not see it.
+            [ "$(cat "$LOCK_DIR/pid" 2>/dev/null || true)" != "$_owner" ] \
+                || rm -rf "$LOCK_DIR" 2>/dev/null || true
             continue
         fi
         _tries=$((_tries + 1))
         [ "$_tries" -lt 150 ] || fatal "another proxy-unifi operation is still running (pid $_owner)"
         sleep 0.2 2>/dev/null || sleep 1
     done
-    printf '%s\n' "$LOCK_OWNER" > "$LOCK_DIR/pid" \
-        || { rm -rf "$LOCK_DIR" 2>/dev/null || true; fatal "could not initialize operation lock"; }
+    _start="$(proc_start "$LOCK_OWNER")" || _start=""
+    if ! { [ -z "$_start" ] || printf '%s\n' "$_start" > "$LOCK_DIR/start"; } \
+        || ! printf '%s\n' "$LOCK_OWNER" > "$LOCK_DIR/pid"; then
+        rm -rf "$LOCK_DIR" 2>/dev/null || true; fatal "could not initialize operation lock"
+    fi
     LOCK_HELD=1
 }
 
@@ -4900,9 +4926,8 @@ fallback_detach() {
 # 0 when a live process holds the CLI lock.
 lock_busy() {
     [ -d "$LOCK_DIR" ] || return 1
-    _lb="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
-    case "$_lb" in ""|*[!0-9]*) return 0 ;; esac
-    kill -0 "$_lb" 2>/dev/null
+    lock_owner_alive "$LOCK_DIR" && return 0
+    [ $? = 2 ]
 }
 
 # One watchdog run (the timer's job). It never waits: a held lock means the

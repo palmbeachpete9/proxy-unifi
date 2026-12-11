@@ -158,34 +158,53 @@ bounded_curl() {
     [ "$_size" -le "$_max" ] || { rm -f "$_dest"; return 1; }
 }
 
+# The CLI's lock, read the same way: an owner is its process id plus its
+# start time, so an id reused after a reboot does not keep the lock.
+PROC_DIR=/proc
+install_proc_start() {   # <pid>
+    [ -r "$PROC_DIR/$1/stat" ] || return 1
+    awk '{ sub(/^.*\) /, ""); print $20; exit }' "$PROC_DIR/$1/stat" 2>/dev/null
+}
+
+install_lock_owner_alive() {   # <lock dir>: 0 alive, 1 gone, 2 not initialized
+    _la_pid="$(cat "$1/pid" 2>/dev/null || true)"
+    case "$_la_pid" in ""|*[!0-9]*) return 2 ;; esac
+    kill -0 "$_la_pid" 2>/dev/null || return 1
+    _la_want="$(cat "$1/start" 2>/dev/null || true)"
+    [ -n "$_la_want" ] || return 0
+    _la_have="$(install_proc_start "$_la_pid")" || return 0
+    [ "$_la_have" = "$_la_want" ]
+}
+
 acquire_install_lock() {
     mkdir -p "$ROOT" || return 1
     _tries=0
     _uninitialized=0
     while ! mkdir "$LOCK_DIR" 2>/dev/null; do
         _owner="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
-        case "$_owner" in ""|*[!0-9]*) _owner="" ;; esac
-        if [ -z "$_owner" ]; then
+        install_lock_owner_alive "$LOCK_DIR" && _la=0 || _la=$?
+        if [ "$_la" = 2 ]; then
             _uninitialized=$((_uninitialized + 1))
             if [ "$_uninitialized" -lt 10 ]; then
                 sleep 0.2 2>/dev/null || sleep 1
                 continue
             fi
-            rm -rf "$LOCK_DIR" 2>/dev/null || true
-            _uninitialized=0
-            continue
         fi
         _uninitialized=0
-        if ! kill -0 "$_owner" 2>/dev/null; then
-            rm -rf "$LOCK_DIR" 2>/dev/null || true
+        if [ "$_la" != 0 ]; then
+            [ "$(cat "$LOCK_DIR/pid" 2>/dev/null || true)" != "$_owner" ] \
+                || rm -rf "$LOCK_DIR" 2>/dev/null || true
             continue
         fi
         _tries=$((_tries + 1))
         [ "$_tries" -lt 150 ] || { echo "another proxy-unifi operation is still running" >&2; return 1; }
         sleep 0.2 2>/dev/null || sleep 1
     done
-    printf '%s\n' "$$" > "$LOCK_DIR/pid" \
-        || { rm -rf "$LOCK_DIR" 2>/dev/null || true; return 1; }
+    _start="$(install_proc_start "$$")" || _start=""
+    if ! { [ -z "$_start" ] || printf '%s\n' "$_start" > "$LOCK_DIR/start"; } \
+        || ! printf '%s\n' "$$" > "$LOCK_DIR/pid"; then
+        rm -rf "$LOCK_DIR" 2>/dev/null || true; return 1
+    fi
 }
 
 preflight() {
