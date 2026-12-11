@@ -306,8 +306,8 @@ Run `proxy` → **20. Updates** → **6. UniFi OS & Applications updates**:
    (`apt.artifacts.ui.com`, `apt-beta.artifacts.ui.com`,
    `apt-release-candidate.artifacts.ui.com`), and the storage their packages
    download from (`jfrog-prod-usw2-shared-oregon-main.s3.amazonaws.com`).
-3. **When the proxy is down**: connections to these domains use the normal internet
-   (the default) or are blocked.
+3. **Behaviour when tunnel is offline**: connections to these domains use the
+   direct WAN path via ISP (the default) or are blocked.
 
 **Check status** shows the path, the number of pinned addresses, and any error.
 Changes apply without restarting the proxy core.

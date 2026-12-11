@@ -3339,14 +3339,13 @@ menu_updates() {
 # Updates 6: the gateway's own UniFi OS and application downloads through the proxy.
 menu_gw_routes() {
     load_settings
-    if [ "$GW_ROUTES_FAIL_CLOSED" = on ]; then _mg_down="blocked"; else _mg_down="normal internet"; fi
+    if [ "$GW_ROUTES_FAIL_CLOSED" = on ]; then _mg_down="blocked"; else _mg_down="direct WAN path via ISP"; fi
     echo "UniFi OS & Applications updates:"
-    echo "Sends the gateway's own update checks and downloads through the proxy."
-    echo "Its other traffic and the LAN keep their routes."
+    echo "Sends traffic to Ubiquiti Firmware update endpoints through the tunnel by modifying gateway routing."
     echo
-    echo " 1. On / Off               (current: $GW_ROUTES)"
-    echo " 2. Domains                ($(printf '%s\n' "$GW_ROUTES_DOMAINS" | tr ',' '\n' | wc -l | tr -d ' ') in the list)"
-    echo " 3. When the proxy is down (current: $_mg_down)"
+    echo " 1. On / Off                         (current: $GW_ROUTES)"
+    echo " 2. Domains                          ($(printf '%s\n' "$GW_ROUTES_DOMAINS" | tr ',' '\n' | wc -l | tr -d ' ') in the list)"
+    echo " 3. Behaviour when tunnel is offline (currently: $_mg_down)"
     echo " 0. Back"
     printf 'Choice: '; read -r _mg || true
     echo
@@ -3361,7 +3360,7 @@ menu_gw_routes() {
            esac ;;
         2) menu_gw_domains ;;
         3) echo "While the proxy is down, connections to these domains:"
-           echo " 1. Use the normal internet"
+           echo " 1. Use the direct WAN path via ISP"
            echo " 2. Are blocked"
            echo " 0. Back"
            printf 'Choice [Enter = unchanged]: '; read -r _v || true
