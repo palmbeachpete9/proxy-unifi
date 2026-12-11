@@ -147,7 +147,7 @@ class FirewallCase(unittest.TestCase):
             helpers = "\n".join(function(name) for name in (
                 "_fw_rule", "_input_first", "_fw_jump_first", "_fw_lock_one", "fw_lock",
                 "_ingress_step", "_ingress_chain_rules", "_ingress_chain_each",
-                "_ingress_rules_ok", "_ingress_rules_add", "_forward_lead",
+                "_ingress_rules_ok", "_ingress_rules_add", "_forward_lead", "fw_guard_repair",
             ) + (("_ingress_rt_ok", "_ingress_rt_add", "_ingress_rt_del") if lan_route else ()))
             lan = ("LAN_ROUTE=on INGRESS_LR=pu-lr0 INGRESS_RUN=%s\n"
                    "_ingress_rt_blocker() { :; }\n_ingress_rt_route() { :; }\n" % work
@@ -275,6 +275,40 @@ class ForwardOrderTests(FirewallCase):
                 forward = state["filter"]["FORWARD"]
                 self.assertEqual(sorted(map(tuple, forward[:3])), sorted(map(tuple, LR_FORWARD + [VETH_DROP])))
                 self.assertEqual(sum(rule in LR_FORWARD for rule in forward), 2)
+
+
+class GuardWhileBusyTests(FirewallCase):
+    """The guard timer skips its run while another operation holds the lock;
+    the listener's guard, if UniFi dropped it meanwhile, is put back anyway."""
+
+    WIPE = ("iptables -F PROXY_UNIFI_WG\n"
+            "iptables -A PROXY_UNIFI_WG -p udp --dport 51820 ! -i lo -j DROP\n")
+    OLD = ["-p", "udp", "--dport", "51820", "!", "-i", "lo", "-j", "DROP"]
+    NEW = ["-p", "udp", "--dport", "51821", "!", "-i", "lo", "-j", "DROP"]
+
+    def repair(self, shell, unit, engine, ingress=False):
+        return self.run_case(shell, [FOREIGN], self.WIPE
+                             + "_unit_state() { echo %s; }\ncurrent_engine() { echo %s; }\n"
+                               "ingress_active() { %s; }\nfw_guard_repair\n"
+                             % (unit, engine, "true" if ingress else "false"))
+
+    def test_a_dropped_guard_is_put_back_and_nothing_is_removed(self):
+        for shell in self.shells:
+            for engine, ingress in (("singbox", False), ("awg", False), ("xray", True)):
+                with self.subTest(shell=shell, engine=engine):
+                    result, state = self.repair(shell, "active", engine, ingress)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(state["filter"]["INPUT"][0], WG)
+                    self.assertEqual(state["filter"]["PROXY_UNIFI_WG"], [self.OLD, self.NEW])
+
+    def test_nothing_is_touched_when_no_guard_belongs_there(self):
+        for shell in self.shells:
+            for unit, engine in (("active", "xray"), ("activating", "singbox"), ("inactive", "awg")):
+                with self.subTest(shell=shell, unit=unit, engine=engine):
+                    result, state = self.repair(shell, unit, engine)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(state["filter"]["INPUT"], [FOREIGN])
+                    self.assertEqual(state["filter"]["PROXY_UNIFI_WG"], [self.OLD])
 
 
 if __name__ == "__main__":

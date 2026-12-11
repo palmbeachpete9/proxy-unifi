@@ -1226,11 +1226,11 @@ _fw_jump_first() { _input_first "$1" "$FW_CHAIN" "$INGRESS_IN_CHAIN"; }
 # or jump before removing an old one, so protection never lapses. A jump moved
 # to the front leaves its old copy in place: deleting it by position could hit
 # a rule UniFi inserted meanwhile, and a duplicate jump is harmless.
-_fw_lock_one() {
+_fw_lock_one() {   # <iptables> <port> [keep: leave other ports' rules]
     _ipt="$1"; _p="$2"
     "$_ipt" -N "$FW_CHAIN" 2>/dev/null || true
     _fw_rule "$_ipt" -C "$_p" || _fw_rule "$_ipt" -A "$_p" || return 1
-    "$_ipt" -S "$FW_CHAIN" 2>/dev/null | grep "^-A $FW_CHAIN " | grep -v -- "--dport $_p " \
+    [ "${3:-}" = keep ] || "$_ipt" -S "$FW_CHAIN" 2>/dev/null | grep "^-A $FW_CHAIN " | grep -v -- "--dport $_p " \
         | sed 's/^-A /-D /' | while read -r _rule; do
             # shellcheck disable=SC2086 # iptables prints a rule as separate words
             "$_ipt" $_rule 2>/dev/null || true
@@ -1248,13 +1248,13 @@ _fw_unlock_one() {
     "$_ipt" -X "$FW_CHAIN" 2>/dev/null || true
 }
 
-fw_lock() {
+fw_lock() {   # [keep]
     load_settings
     have iptables || { err "iptables is required to protect sing-box's listener"; return 1; }
-    _fw_lock_one iptables "$WG_PORT" || { err "could not install/verify IPv4 firewall guard"; return 1; }
+    _fw_lock_one iptables "$WG_PORT" "${1:-}" || { err "could not install/verify IPv4 firewall guard"; return 1; }
     # Fail closed (the core does not start), but keep the IPv4 guard in place.
     if _ipv6_enabled; then
-        if ! have ip6tables || ! _fw_lock_one ip6tables "$WG_PORT"; then
+        if ! have ip6tables || ! _fw_lock_one ip6tables "$WG_PORT" "${1:-}"; then
             err "could not install/verify IPv6 firewall guard"
             return 1
         fi
@@ -1482,6 +1482,15 @@ disable_guard_timer() {
 
 _unit_state() {
     systemctl show -p ActiveState "$SERVICE_NAME" 2>/dev/null | sed -n 's/^ActiveState=//p'
+}
+
+# The guard timer's run while another operation holds the lock: put back a
+# guard UniFi dropped (a firewall reload), and change nothing else. It only
+# adds: the operation may be moving the port or switching the core.
+fw_guard_repair() {
+    [ "$(_unit_state)" = active ] || return 0
+    ingress_active || [ "$(current_engine)" = singbox ] || [ "$(current_engine)" = awg ] || return 0
+    fw_lock keep
 }
 
 fw_reconcile() {
@@ -5043,7 +5052,7 @@ case "$cmd" in
     # to the installer.
     sub-refresh-auto|_fallback-probe|fallback-check|_auto-update) need_root ;;
     # The guard timer's 30 s runs skip a held lock: that operation restarts what it changes.
-    _fw-reconcile) need_root; if lock_busy; then exit 0; fi; acquire_lock; recover_transaction ;;
+    _fw-reconcile) need_root; if lock_busy; then FW_BUSY=1; else acquire_lock; recover_transaction; fi ;;
     _update|install-binary|install-service|boot-recover|_fallback-apply)
         need_root; acquire_lock; recover_transaction ;;
     *) err "proxy has no command '$cmd': run 'proxy' for the menu"; exit 1 ;;
@@ -5061,7 +5070,7 @@ case "$cmd" in
     install-binary)  cmd_install_binary ;;
     install-service) install_service ;;
     boot-recover)    boot_recover ;;
-    _fw-reconcile)   fw_reconcile ;;
+    _fw-reconcile)   if [ -n "${FW_BUSY:-}" ]; then fw_guard_repair; else fw_reconcile; fi ;;
     fallback-check)  fallback_check ;;
     _fallback-probe) _fallback_probe "${1:-}" "${2:-}" "${3:-}" ;;
     _fallback-apply) _fallback_apply "${1:-}" "${2:-}" "${3:-}" ;;
