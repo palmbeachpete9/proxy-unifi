@@ -46,7 +46,8 @@ from urllib.parse import urlsplit
 from proxylib import (die, valid_host, safe_port, xray_outbound_servers,
                       is_non_public_host as _is_non_public,
                       validate_xhttp_download_settings, nested_too_deep,
-                      dispatch_subcommand, check_field_spelling,
+                      dispatch_subcommand, check_field_spelling, reject_insecure_tls,
+                      block_private_targets, is_xray_direct,
                       LOCAL_PATH_FIELDS as _FORBIDDEN_KEYS,
                       PATHLIKE_KEY as _PATHLIKE_KEY)
 
@@ -112,6 +113,7 @@ def _validate_untrusted_tree(value, path="profile"):
             if not isinstance(key, str):
                 die("%s has a non-string key" % path)
             check_field_spelling(path, key, folded)
+            reject_insecure_tls(path, key, child)
             if key in _FORBIDDEN_KEYS and child not in (None, "", []):
                 die("unsafe local file/device field is not allowed: %s.%s" % (path, key))
             if _PATHLIKE_KEY.search(key) and key not in _FORBIDDEN_KEYS \
@@ -136,7 +138,8 @@ def _validate_tls_pin_destination(outbound, targets):
     an older local binary manually.
     """
     stream = outbound.get("streamSettings")
-    if not isinstance(stream, dict) or stream.get("network") not in ("grpc", "hysteria"):
+    network = str(stream.get("network", "")).lower() if isinstance(stream, dict) else ""
+    if network not in ("grpc", "hysteria"):
         return
     tls = stream.get("tlsSettings")
     if not isinstance(tls, dict) or not tls.get("pinnedPeerCertSha256"):
@@ -150,7 +153,7 @@ def _validate_tls_pin_destination(outbound, targets):
         except ValueError:
             continue
         die("provider uses certificate pinning with an IP-based %s target but no "
-            "TLS serverName; this is unsafe on older Xray cores" % stream["network"])
+            "TLS serverName; this is unsafe on older Xray cores" % network)
 
 
 def _primary_inbound(cfg):
@@ -318,8 +321,8 @@ def validate_profile(cfg):
         if tag not in (None, ""):
             _safe_text(tag, "outbound tag")
         targets = xray_outbound_servers(outbound)
-        local_protocols = {"blackhole", "freedom", "dns", "loopback"}
-        if protocol not in local_protocols and not targets:
+        local_protocols = {"blackhole", "freedom", "direct", "dns", "loopback"}
+        if protocol.lower() not in local_protocols and not targets:
             die("outbound protocol '%s' uses an unsupported destination schema" % protocol)
         for host, port in targets:
             host = valid_host(host)
@@ -328,7 +331,7 @@ def validate_profile(cfg):
             if port not in (None, ""):
                 safe_port(port)
         _validate_tls_pin_destination(outbound, targets)
-        if outbound.get("protocol") == "freedom":
+        if is_xray_direct(outbound):
             settings = outbound.get("settings")
             redirect = settings.get("redirect") if isinstance(settings, dict) else None
             if redirect:
@@ -396,10 +399,12 @@ def validate_profile(cfg):
             die("%s subjectSelector is malformed or too large" % key)
         for selector in selectors:
             _safe_text(selector, "%s subjectSelector" % key)
-        ping = observatory.get("probeURL", observatory.get("probeUrl"))
+        # observatory reads probeURL, burstObservatory pingConfig.destination:
+        # check every one present, not just the one a core is expected to use.
+        probes = [observatory.get("probeURL"), observatory.get("probeUrl")]
         config = observatory.get("pingConfig")
         if isinstance(config, dict):
-            ping = config.get("destination", ping)
+            probes.append(config.get("destination"))
             interval = config.get("interval")
             if interval is not None:
                 seconds = _duration_seconds(interval)
@@ -415,8 +420,9 @@ def validate_profile(cfg):
                 die("%s probe sampling must be 1-100" % key)
         elif config is not None:
             die("%s pingConfig must be an object" % key)
-        if ping:
-            _validate_remote_url(ping, "%s probe destination" % key)
+        for ping in probes:
+            if ping not in (None, ""):
+                _validate_remote_url(ping, "%s probe destination" % key)
         probe_interval = observatory.get("probeInterval")
         if probe_interval is not None:
             seconds = _duration_seconds(probe_interval)
@@ -449,6 +455,13 @@ def sanitize_provider(cfg):
     # without an inbound (api/stats/metrics/policy control planes; reverse tunnels).
     for k in ("api", "stats", "metrics", "policy", "reverse", "geodata"):
         out.pop(k, None)
+    # Direct routes never reach private or loopback targets, whatever sends
+    # there: a redirect, an observatory probe, a name resolving to 127.0.0.1.
+    try:
+        out["outbounds"] = [block_private_targets(ob) if is_xray_direct(ob) else ob
+                            for ob in out.get("outbounds", [])]
+    except ValueError:
+        die("a direct outbound has malformed settings or finalRules")
     log = out.get("log")
     if isinstance(log, dict):
         log = dict(log)
@@ -520,7 +533,7 @@ def _outbound_server(ob):
     """Best-effort (host, port) of a proxy outbound (vnext/servers shapes)."""
     if not isinstance(ob, dict):
         return (None, None)
-    if ob.get("protocol") in ("blackhole", "freedom", "dns", "loopback"):
+    if str(ob.get("protocol", "")).lower() in ("blackhole", "freedom", "direct", "dns", "loopback"):
         return (None, None)
     for host, port in xray_outbound_servers(ob):
         host = valid_host(host)

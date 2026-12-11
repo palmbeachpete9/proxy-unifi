@@ -801,6 +801,7 @@ SH
     {
         echo 'py() { python3 "$@"; }'
         echo 'INGRESS_HOST_IP=169.254.77.1; INGRESS_PORT=41820'
+        echo "BIN_DIR='$SRC'"
         fn_src ingress_overlay_for
     } > "$_kd/overlay.sh"
     if python3 - "$_kd" <<'PY'
@@ -828,6 +829,9 @@ assert direct["tag"] == "direct" and direct["settings"]["finalRules"][0] == allo
 assert direct["settings"]["finalRules"][1]["action"] == "block"
 assert {"10.0.0.0/8", "127.0.0.0/8", "192.168.0.0/16"} <= set(direct["settings"]["finalRules"][1]["ip"])
 assert alias["tag"] == "alias" and alias["settings"]["finalRules"][0]["action"] == "block"
+# A provider pool's direct outbounds already end with the block: not added twice.
+again = overlay({"inbounds": [wg], "outbounds": [direct]})["outbounds"][0]
+assert again["settings"]["finalRules"] == direct["settings"]["finalRules"], again
 # Nothing to guard: no outbounds in the overlay.
 assert "outbounds" not in overlay({"inbounds": [wg], "outbounds": [{"tag": "p", "protocol": "vless"}]})
 # A lone untagged direct outbound is replaced in place; beside another
@@ -2782,6 +2786,7 @@ assert tags == [["socks", "http"], None], tags' "$_d/pool/01-provider.json"
     {
         echo 'py() { python3 "$@"; }'
         echo 'INGRESS_HOST_IP=169.254.77.1; INGRESS_PORT=41820'
+        echo "BIN_DIR='$SRC'"
         fn_src ingress_overlay_for
     } > "$_d/overlay.sh"
     echo '{}' > "$_d/empty.json"

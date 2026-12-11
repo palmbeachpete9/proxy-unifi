@@ -94,6 +94,8 @@ def parse_ss(link):
     out = {"type": "shadowsocks", "tag": "proxy", "server": host,
            "server_port": port, "method": method, "password": password}
     if name:
+        if "cert" in _plugin_option_keys(opts):
+            die("SIP003 plugin option 'cert' names a local file; not allowed")
         out["plugin"] = "obfs-local" if name == "simple-obfs" else name
         out["plugin_opts"] = opts
     if _bool_value(qg(query, "tfo", "fastopen"), "TCP Fast Open option"):
@@ -201,6 +203,27 @@ def parse_tuic(link):
             die("tuic network must be 'tcp' or 'udp'")
         out["network"] = network
     return out, host, port
+
+
+def _plugin_option_keys(opts):
+    """The option names sing-box reads from SIP003 plugin options: pairs split
+    at ';', key and value at '=', a backslash escaping the next character."""
+    keys, key, escaped, in_value = set(), "", False, False
+    for ch in opts + ";":
+        if escaped:
+            escaped = False
+            if not in_value:
+                key += ch
+        elif ch == "\\":
+            escaped = True
+        elif ch == ";":
+            keys.add(key)
+            key, in_value = "", False
+        elif ch == "=":
+            in_value = True
+        elif not in_value:
+            key += ch
+    return keys
 
 
 def parse_link(link):

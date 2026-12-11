@@ -1565,13 +1565,10 @@ ingress_retry() { rm -f "$INGRESS_FAILS"; }
 # which Xray also checks first); otherwise tunnel clients could reach the
 # gateway's own services and other networks through direct routes.
 ingress_overlay_for() {
-    py - "$INGRESS_HOST_IP" "$INGRESS_PORT" "$@" <<'PYEOF'
-import copy, json, sys
-# Xray's own list (common/geodata: GetPrivateIPMatcher).
-PRIVATE = ["0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
-           "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24",
-           "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24",
-           "224.0.0.0/3", "::/127", "fc00::/7", "fe80::/10", "ff00::/8"]
+    py - "$BIN_DIR" "$INGRESS_HOST_IP" "$INGRESS_PORT" "$@" <<'PYEOF'
+import json, sys
+sys.path.insert(0, sys.argv.pop(1))
+from proxylib import block_private_targets, is_xray_direct
 
 def merge(current, extra, prepend):
     # Xray's multi-config merge: replace the first entry with the same tag,
@@ -1606,17 +1603,14 @@ if "sniffing" in wireguard[0]:
 overlay = {"inbounds": [inbound]}
 untagged = [o for o in outbounds if not o.get("tag")]
 for outbound in outbounds:
-    if str(outbound.get("protocol", "")).lower() not in ("freedom", "direct"):
+    if not is_xray_direct(outbound):
         continue
     if not outbound.get("tag") and len(untagged) != 1:
         sys.exit("an untagged direct outbound sits among other untagged outbounds")
-    guarded = copy.deepcopy(outbound)
-    settings = guarded.setdefault("settings", {})
-    rules = settings.get("finalRules") if isinstance(settings, dict) else None
-    if not isinstance(settings, dict) or not isinstance(rules or [], list):
-        sys.exit("unexpected direct outbound settings")
-    settings["finalRules"] = (rules or []) + [{"action": "block", "ip": PRIVATE}]
-    overlay.setdefault("outbounds", []).append(guarded)
+    try:
+        overlay.setdefault("outbounds", []).append(block_private_targets(outbound))
+    except ValueError as error:
+        sys.exit(str(error))
 json.dump(overlay, sys.stdout, indent=2)
 print()
 PYEOF
