@@ -128,6 +128,12 @@ static_tests() {
         bad "ingress guard repairs INPUT ordering and preserves foreign rules"
         printf '%s\n' "$_ingress_order_test"
     fi
+    if _gw_routes_test="$(python3 "$ROOT/tests/test_gw_routes.py" 2>&1)"; then
+        ok "gateway domain routes reconcile DNS, routing, firewall and settings"
+    else
+        bad "gateway domain routes reconcile DNS, routing, firewall and settings"
+        printf '%s\n' "$_gw_routes_test"
+    fi
     if _route_diag_test="$(python3 "$ROOT/tests/test_route_diag.py" 2>&1)"; then
         ok "route diagnostic counts only a real 200 download"
     else
@@ -495,6 +501,7 @@ SH
         cat <<SH
 KERNEL_INGRESS_MARKER='$_id/kernel'; PROMOTION_MARKER='$_id/promotion'
 SERVICE_STATE_MARKER='$_id/state'; BIN_DIR='$_id/bin'; LOG_FILE='$_id/log'
+GW_ROUTES_MARKER='$_id/gateway'
 SH
         cat <<'SH'
 ACTIVE_PID=""
@@ -505,12 +512,12 @@ restore_service_state() { log restore_service_state; }
 release_install_lock() { :; }
 red() { :; }
 SH
-        awk '/^teardown_kernel_ingress\(\) \{/,/^}/; /^cleanup\(\) \{/,/^}/' "$ROOT/install.sh"
+        awk '/^(teardown_kernel_ingress|teardown_gw_routes|cleanup)\(\) \{/,/^}/' "$ROOT/install.sh"
         # shellcheck disable=SC2016 # expanded by the generated script
         echo 'WORKDIR="$(mktemp -d)"; cleanup 1'
     } > "$_id/cleanup.sh"
     _rollback() {  # <markers...>: run the installer's cleanup, print its calls
-        rm -f "$_id/log" "$_id/kernel" "$_id/promotion" "$_id/state"
+        rm -f "$_id/log" "$_id/kernel" "$_id/promotion" "$_id/state" "$_id/gateway"
         for _m in "$@"; do : > "$_id/$_m"; done
         sh "$_id/cleanup.sh" 2>/dev/null
         tr '\n' ';' < "$_id/log"
@@ -520,8 +527,13 @@ SH
         || _teardown_ok=0
     [ "$(_rollback promotion state)" = "restore_promotion;restore_service_state;" ] || _teardown_ok=0
     [ "$(_rollback kernel)" = "restore_promotion;restore_service_state;" ] || _teardown_ok=0
-    [ "$_teardown_ok" = 1 ] && ok "installer rollback removes the kernel path first" \
-        || bad "installer rollback removes the kernel path first"
+    [ "$(_rollback kernel gateway promotion state)" = "systemctl stop proxy-unifi.service;cli _ingress-down;cli _gw-down;restore_promotion;restore_service_state;" ] \
+        || _teardown_ok=0
+    [ "$(_rollback gateway promotion)" = "cli _gw-down;restore_promotion;restore_service_state;" ] \
+        || _teardown_ok=0
+    [ "$(_rollback kernel gateway)" = "restore_promotion;restore_service_state;" ] || _teardown_ok=0
+    [ "$_teardown_ok" = 1 ] && ok "installer rollback removes the kernel path and gateway routes first" \
+        || bad "installer rollback removes the kernel path and gateway routes first"
     rm -rf "$_id"
 
     _bd="$(mktemp -d)"
@@ -965,6 +977,7 @@ ip() { [ "${LINKS:-1}" = 1 ]; }
 current_engine() { echo "$ENG"; }
 fw_lock() { log fw_lock; }
 fw_unlock() { log fw_unlock; }
+gw_routes_reconcile() { log "gw_routes_reconcile $1"; }
 ingress_down() { log ingress_down; rm -f "$INGRESS_ACTIVE"; }
 service_healthy() { [ "${HEALTHY:-1}" = 1 ]; }
 _ingress_count_failure() { log count_failure; }
@@ -978,22 +991,22 @@ calls() { rm -f "$WORK/calls"; fw_reconcile; { tr '\n' ' ' < "$WORK/calls"; } 2>
 ENG=xray
 [ "$(STATE=activating calls)" = "" ] || exit 1
 [ "$(STATE=deactivating calls)" = "" ] || exit 1
-[ "$(STATE=active calls)" = "fw_unlock " ] || exit 1
+[ "$(STATE=active calls)" = "fw_unlock gw_routes_reconcile active " ] || exit 1
 : > "$INGRESS_ACTIVE"
 [ "$(STATE=activating calls)" = "" ] || exit 1
 echo 2 > "$INGRESS_FAILS"
-[ "$(STATE=active HEALTHY=0 calls)" = "fw_lock rules_ok " ] || exit 1
+[ "$(STATE=active HEALTHY=0 calls)" = "fw_lock rules_ok gw_routes_reconcile active " ] || exit 1
 [ -f "$INGRESS_FAILS" ] || exit 1      # not healthy: the failures still count
-[ "$(STATE=active calls)" = "fw_lock rules_ok " ] || exit 1
+[ "$(STATE=active calls)" = "fw_lock rules_ok gw_routes_reconcile active " ] || exit 1
 [ ! -e "$INGRESS_FAILS" ] || exit 1    # seen healthy: the count starts over
-[ "$(STATE=active RULES_OK=0 calls)" = "fw_lock rules_ok rules_add " ] || exit 1
-[ "$(STATE=active LINKS=0 calls)" = "fw_lock count_failure restart " ] || exit 1
+[ "$(STATE=active RULES_OK=0 calls)" = "fw_lock rules_ok rules_add gw_routes_reconcile active " ] || exit 1
+[ "$(STATE=active LINKS=0 calls)" = "fw_lock count_failure gw_routes_reconcile inactive restart " ] || exit 1
 [ "$(STATE= calls)" = "" ] || exit 1   # systemd did not answer: change nothing
 [ -f "$INGRESS_ACTIVE" ] || exit 1
-[ "$(STATE=failed calls)" = "ingress_down fw_unlock " ] || exit 1
+[ "$(STATE=failed calls)" = "ingress_down fw_unlock gw_routes_reconcile failed " ] || exit 1
 ENG=singbox
-[ "$(STATE=active calls)" = "fw_lock " ] || exit 1
-[ "$(STATE=inactive calls)" = "fw_unlock " ] || exit 1
+[ "$(STATE=active calls)" = "fw_lock gw_routes_reconcile active " ] || exit 1
+[ "$(STATE=inactive calls)" = "fw_unlock gw_routes_reconcile inactive " ] || exit 1
 SH
     } > "$_kd/reconcile.sh"
     if WORK="$_kd" sh "$_kd/reconcile.sh"; then ok "guard reconciles by unit state"

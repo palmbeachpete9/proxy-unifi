@@ -21,6 +21,7 @@ BIN_DIR="$ROOT/bin"
 ONBOOT_DIR="/data/on_boot.d"
 ONBOOT_DST="$ONBOOT_DIR/15-proxy-unifi.sh"
 KERNEL_INGRESS_MARKER="/run/proxy-unifi/kernel-ingress"   # the CLI's INGRESS_ACTIVE
+GW_ROUTES_MARKER="/run/proxy-unifi/gw-routes"
 
 red() { printf '\033[31m%s\033[0m\n' "$*"; }
 grn() { printf '\033[32m%s\033[0m\n' "$*"; }
@@ -109,6 +110,12 @@ teardown_kernel_ingress() {
     "$BIN_DIR/proxy-unifi" _ingress-down >/dev/null 2>&1 || true
 }
 
+teardown_gw_routes() {
+    [ -f "$GW_ROUTES_MARKER" ] || return 0
+    "$BIN_DIR/proxy-unifi" _gw-down >/dev/null 2>&1 \
+        || red "Warning: gateway route teardown reported an error during rollback. See $GW_ROUTES_MARKER.error." >&2
+}
+
 release_install_lock() {
     if [ "$(cat "$LOCK_DIR/pid" 2>/dev/null || true)" = "$$" ]; then
         rm -rf "$LOCK_DIR" 2>/dev/null || true
@@ -122,6 +129,7 @@ cleanup() {
     _keep_workdir=0
     if [ -f "$PROMOTION_MARKER" ] || [ -f "$SERVICE_STATE_MARKER" ]; then
         teardown_kernel_ingress
+        teardown_gw_routes
     fi
     if ! restore_promotion; then
         red "Automatic script rollback was incomplete; recovery backup kept at $WORKDIR"

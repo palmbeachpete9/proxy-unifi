@@ -30,6 +30,7 @@ firmware upgrades via [unifi-common](https://github.com/unifi-utilities/unifi-co
 - [Shadowsocks 2022](#shadowsocks-2022)
 - [AmneziaWG profiles](#amneziawg-profiles)
 - [Kernel WireGuard ingress (Xray and sing-box)](#kernel-wireguard-ingress-xray-and-sing-box)
+- [Gateway domain routes](#gateway-domain-routes)
 - [Subscriptions and JSON pools](#subscriptions-and-json-pools)
 - [Fallback pool](#fallback-pool)
 - [Usage](#usage)
@@ -286,6 +287,51 @@ its WireGuard endpoint. AmneziaWG profiles keep their own WireGuard.
 - **Installing an older version:** versions without this mode cannot remove it,
   and it would keep the WireGuard port. Run `systemctl stop proxy-unifi` first
   (or reboot after installing).
+
+## Gateway domain routes
+
+Gateway domain routes are off by default. They send gateway-originated connections
+to selected domains through proxy-unifi. The rules apply to local output only.
+LAN clients continue to follow their UniFi Policy Table rules.
+
+Use **WireGuard settings** in the `proxy` menu or run:
+
+```sh
+proxy set gw-routes on
+proxy set gw-domains fw-update.ui.com,fw-download.ui.com,apt.artifacts.ui.com
+proxy set gw-fail-closed on
+```
+
+The domains shown above are the defaults. Pass `''` to `gw-domains` to restore them.
+Gateway routes check the local proxy service and its listening sockets, along
+with the state of the tunnel interface. When the service is unhealthy or the
+routing interface is down, matching IPv4 traffic uses the normal routing table
+by default (fail-open). Turn on fail-closed to block that traffic while the path
+is down. Pair gateway routes with the [Fallback pool](#fallback-pool) to probe
+upstream node liveness and switch nodes. **Check status** shows the path,
+resolved IP counts, and setup errors. Changes apply without restarting the proxy
+core.
+
+The gateway needs `ip`, `iptables`, `ipset`, and dnsmasq with ipset support.
+On UniFi OS, `ubios-udapi-server` supervises dnsmasq. The usual drop-in directory
+is `/run/dnsmasq.dhcp.conf.d` on UniFi OS 4.3+ and `/run/dnsmasq.conf.d` on older
+versions. A running `dnsmasq.service` is supported too. The script prefers the
+existing directory in dnsmasq's `--conf-dir` argument, then checks the two paths
+above. Set `GW_DNSMASQ_DIR` in the environment to override detection. A drop-in
+change restarts dnsmasq so it reads the new configuration.
+
+The drop-in populates the address sets from DNS replies. While the proxy core is
+healthy and the WireGuard client interface is up, its per-domain `server=` rule
+forwards queries to the first IPv4 tunnel DNS resolver. This applies to every
+query the gateway's dnsmasq handles for those domains, including queries from
+LAN clients. Avoid listing the same domain in gateway routes and UniFi Policy
+Engine domain rules because their dnsmasq `ipset=` matches can collide.
+
+Routing follows resolved IPs. Connections to other sites sharing the same CDN
+address can take the same path. Queries that bypass local dnsmasq and connections
+using cached addresses may escape classification until dnsmasq resolves them.
+With IPv6 enabled and `ip6tables` available, matching IPv6 connections are rejected
+quickly so dual-stack clients can fall back to the IPv4 tunnel.
 
 ## Subscriptions and JSON pools
 
