@@ -324,7 +324,8 @@ stay; a name the resolver does not answer keeps its earlier addresses. Turning t
 option off removes the lines and the rules.
 
 Limits: IPv4 only (only IPv4 addresses are pinned, so the gateway uses IPv4 for
-these names). LAN clients keep their own DNS and routes for these names. If
+these names). LAN devices that use the gateway's DNS get the pinned addresses too (dnsmasq
+reads `/etc/hosts`), but their routes stay as they are. If
 `/etc/hosts` has your own lines for a listed name, the first line wins: **Check
 status** names them, so you can delete yours.
 
