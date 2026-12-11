@@ -134,6 +134,18 @@ static_tests() {
         bad "route diagnostic counts only a real 200 download"
         printf '%s\n' "$_route_diag_test"
     fi
+    if _provider_guard_test="$(python3 "$ROOT/tests/test_provider_guards.py" 2>&1)"; then
+        ok "provider profiles and links stay away from local services and files"
+    else
+        bad "provider profiles and links stay away from local services and files"
+        printf '%s\n' "$_provider_guard_test"
+    fi
+    if _shell_guard_test="$(python3 "$ROOT/tests/test_shell_guards.py" 2>&1)"; then
+        ok "lock, installer, units, diagnostic and rebuild guards hold"
+    else
+        bad "lock, installer, units, diagnostic and rebuild guards hold"
+        printf '%s\n' "$_shell_guard_test"
+    fi
     # ShellCheck is the slowest static check; run it alongside the others and
     # report it at the end of this tier.
     _sc_log=""
