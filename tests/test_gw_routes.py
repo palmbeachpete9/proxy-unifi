@@ -428,7 +428,7 @@ cmd_set "$@"
                 f.settings.write_text(ON)
                 self.checked(f, "gw_routes_reconcile active")
                 out = self.checked(f, "gw_routes_status").splitlines()
-                self.assertEqual(out[0], "unifi updates: via wgclt1 (when down: normal internet), 2 domains, "
+                self.assertEqual(out[0], "unifi updates: via wgclt1 (when tunnel is offline: direct WAN path via ISP), 2 domains, "
                                          f"3 addresses pinned in {f.hosts}")
                 self.assertIn("other lines for updates.example.com", out[1])
                 out = self.checked(f, "GW_ROUTES=off\ngw_routes_status")
