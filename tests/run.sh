@@ -1719,6 +1719,50 @@ with tempfile.TemporaryDirectory() as tmp:
     assert fb.load_state(bad)["nodes"] == {}
 PY
 
+    # Going back to a higher entry takes good checks made now: never one this
+    # run did not check, nor a streak from while return was off (fallback off
+    # clears the counters in the CLI). Thresholds below 1 would switch on every run.
+    py_case "mkfallback: return needs fresh checks" "$SRC" <<'PY'
+import contextlib, io, os, subprocess, sys
+sys.path.insert(0, sys.argv[1])
+import mkfallback as fb
+def entry(i):
+    return {"sub": "1", "meta": {"id": ("%x" % i) * 64, "label": "n%d" % i, "kind": "link",
+                                 "scheme": "vless", "server": "s"}, "missing": False}
+pool = [entry(i) for i in (1, 2, 3)]
+key = lambda i: "1:" + ("%x" % (i + 1)) * 64
+on3 = ("1", pool[2]["meta"]["id"])
+up = [True, False, True]
+probe = lambda i, kind: (True, 50, "") if up[i] else (False, 0, "timeout")
+cfg = {"down": 3, "up": 2, "ret": True}
+# #1's streak is old; this run checks #2 (down): no switch to the unchecked #1
+state, applied = fb.load_state("/nonexistent"), []
+state["nodes"][key(0)] = {"fails": 0, "oks": 5, "at": 1000, "ms": 9, "err": ""}
+state["rot"] = 1
+fb.run_once(pool, state, on3, cfg, probe, lambda i, r: (applied.append(i), (True, ""))[1], 1060)
+assert applied == [], applied
+# with return off nothing above is checked: a streak from before does not count later
+state, applied = fb.load_state("/nonexistent"), []
+state["nodes"][key(0)] = {"fails": 0, "oks": 1, "at": 1000, "ms": 9, "err": ""}
+fb.run_once(pool, state, on3, dict(cfg, ret=False), probe, lambda i, r: (applied.append(i), (True, ""))[1], 1060)
+fb.run_once(pool, state, on3, cfg, probe, lambda i, r: (applied.append(i), (True, ""))[1], 1120)
+assert applied == [] and state["nodes"][key(0)]["oks"] == 1, (applied, state)
+# consecutive checks (one return check per run in turn, #1 then #2) still add up
+state, applied = fb.load_state("/nonexistent"), []
+for n in range(3):
+    fb.run_once(pool, state, on3, cfg, probe, lambda i, r: (applied.append(i), (True, ""))[1], 1000 + 60 * n)
+assert applied == [0], (applied, state)
+for bad in (["--down", "0"], ["--up", "0"], ["--timeout", "0"], ["--down", "-1"]):
+    args = dict(zip(["--down", "--up", "--timeout"], ["3", "2", "5"]))
+    args.update(dict([bad]))
+    run = subprocess.run([sys.executable, os.path.join(sys.argv[1], "mkfallback.py"), "run",
+                          "--pool", "/nonexistent", "--state", "/nonexistent", "--last", "/nonexistent",
+                          "--selected", "/nonexistent", "--cli", "/bin/false", "--return", "on"]
+                         + [x for kv in args.items() for x in kv],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+    assert run.returncode == 2 and "at least 1" in run.stderr, (bad, run.returncode, run.stderr)
+PY
+
     # A switch the CLI refuses as stale (the user acted during the run) ends the
     # run: no other candidate is tried and no switch is recorded.
     py_case "mkfallback: a stale switch ends the run" "$SRC" <<'PY'
