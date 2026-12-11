@@ -76,7 +76,7 @@ for _name in ("log", "api", "dns", "routing", "policy", "inbounds", "outbounds",
               "dnsLog", "access", "error", "loglevel", "downloadSettings", "unixSettings",
               "dsSettings", "certificateFile", "keyFile", "masterKeyLog", "socketPath",
               "unixSocket", "unixSocketPath", "pinnedPeerCertSha256", "serverName",
-              "allowInsecure"):
+              "allowInsecure", "finalRules", "connectivity"):
     CHECKED_FIELDS.setdefault(_name.casefold(), set()).add(_name)
 
 
@@ -328,18 +328,16 @@ def is_xray_direct(outbound):
 
 
 def block_private_targets(outbound):
-    """A copy of a direct outbound whose final rules end by blocking private
-    and loopback targets (after its own rules, which Xray checks first)."""
+    """A copy of a direct outbound whose final rules start by blocking private
+    and loopback targets: Xray takes the first matching rule, so a provider's
+    allow placed before the block would win."""
     guarded = copy.deepcopy(outbound)
     settings = guarded.setdefault("settings", {})
     rules = settings.get("finalRules") if isinstance(settings, dict) else None
     if not isinstance(settings, dict) or not isinstance(rules or [], list):
         raise ValueError("unexpected direct outbound settings")
     block = {"action": "block", "ip": list(XRAY_PRIVATE_IPS)}
-    rules = list(rules or [])
-    if not rules or rules[-1] != block:
-        rules.append(block)
-    settings["finalRules"] = rules
+    settings["finalRules"] = [block] + [rule for rule in rules or [] if rule != block]
     return guarded
 
 

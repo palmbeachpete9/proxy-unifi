@@ -399,12 +399,13 @@ def validate_profile(cfg):
             die("%s subjectSelector is malformed or too large" % key)
         for selector in selectors:
             _safe_text(selector, "%s subjectSelector" % key)
-        # observatory reads probeURL, burstObservatory pingConfig.destination:
-        # check every one present, not just the one a core is expected to use.
+        # observatory reads probeURL, burstObservatory pingConfig.destination and
+        # pingConfig.connectivity (fetched by the core itself, through no
+        # outbound): check every one present, not just the one a core is expected to use.
         probes = [observatory.get("probeURL"), observatory.get("probeUrl")]
         config = observatory.get("pingConfig")
         if isinstance(config, dict):
-            probes.append(config.get("destination"))
+            probes += [config.get("destination"), config.get("connectivity")]
             interval = config.get("interval")
             if interval is not None:
                 seconds = _duration_seconds(interval)

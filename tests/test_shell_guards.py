@@ -271,6 +271,26 @@ class RebuildTests(unittest.TestCase):
                     self.assertEqual(sorted(p.name for p in etc.iterdir()), ["config.json", "link.txt"])
 
 
+class UninstallTests(unittest.TestCase):
+    def test_the_guard_timer_and_a_running_guard_stop_before_the_guard_is_removed(self):
+        # A guard run already under way could put the guard back after
+        # fw_unlock, with no timer left to clear it.
+        stubs = ("need_root() { :; }\ndisable_refresh_timer() { :; }\nsleep() { :; }\n"
+                 "systemctl() { echo \"systemctl $*\" >> \"$LOG\"; case \"$1\" in is-active) return 3 ;; esac; }\n"
+                 "ingress_down() { :; }\nfw_unlock() { echo fw_unlock >> \"$LOG\"; }\nrm() { :; }\n"
+                 "remove_proxy_link() { :; }\nc_ylw() { :; }\nfatal() { exit 1; }\n"
+                 "SERVICE_NAME=proxy-unifi GUARD_SERVICE_NAME=proxy-unifi-guard FB_SERVICE_NAME=fb\n")
+        script = stubs + function(CLI, "disable_guard_timer") + "\n" + function(CLI, "cmd_uninstall") + "\ncmd_uninstall\n"
+        for shell in SHELLS:
+            with self.subTest(shell=shell), tempfile.TemporaryDirectory() as tmp:
+                log = Path(tmp) / "calls"
+                subprocess.run([shell, "-c", script], timeout=10, env=dict(os.environ, LOG=str(log)))
+                calls = log.read_text().splitlines()
+                unlock = calls.index("fw_unlock")
+                self.assertIn("systemctl disable --now proxy-unifi-guard.timer", calls[:unlock])
+                self.assertIn("systemctl stop proxy-unifi-guard.service", calls[:unlock])
+
+
 class HealthReasonTests(unittest.TestCase):
     def test_reason_lists_only_the_wireguard_port(self):
         script = ("WG_PORT=5182 SERVICE_NAME=proxy-unifi\n"

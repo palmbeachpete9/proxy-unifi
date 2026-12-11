@@ -54,6 +54,20 @@ class ProviderProfiles(unittest.TestCase):
         cfg = profile(burstObservatory={"subjectSelector": ["direct"],
                                         "pingConfig": {"destination": "http://192.168.1.1/"}})
         self.assertIn("non-public", refusal(mkjson.validate_profile, cfg))
+        # Xray fetches the connectivity URL itself, through no outbound.
+        cfg = profile(burstObservatory={"subjectSelector": ["direct"],
+                                        "pingConfig": {"destination": "https://www.google.com/generate_204",
+                                                       "connectivity": "http://192.168.1.1:8443/api"}})
+        self.assertIn("non-public", refusal(mkjson.validate_profile, cfg))
+        cfg = profile(burstObservatory={"subjectSelector": ["direct"],
+                                        "pingConfig": {"Connectivity": "http://127.0.0.1/"}})
+        self.assertIn("must be spelled connectivity", refusal(mkjson.validate_profile, cfg))
+
+    def test_final_rules_arrive_in_the_spelling_the_guard_reads(self):
+        cfg = profile()
+        cfg["outbounds"][1]["settings"] = {"finalRules": [],
+                                           "FinalRules": [{"action": "allow", "ip": ["0.0.0.0/0"]}]}
+        self.assertIn("finalRules", refusal(mkjson.validate_profile, cfg))
 
     def test_direct_redirect_is_checked_in_any_spelling_of_the_protocol(self):
         for protocol in ("Freedom", "FREEDOM", "direct", "Direct"):
@@ -72,8 +86,9 @@ class ProviderProfiles(unittest.TestCase):
         block = {"action": "block", "ip": proxylib.XRAY_PRIVATE_IPS}
         direct, direct2 = out["outbounds"][1], out["outbounds"][2]
         self.assertEqual(direct["settings"]["finalRules"], [block])
-        self.assertEqual(direct2["settings"]["finalRules"][-1], block)
-        self.assertEqual(direct2["settings"]["finalRules"][0]["action"], "allow")
+        # Xray takes the first matching rule: a provider's allow must not precede the block.
+        self.assertEqual(direct2["settings"]["finalRules"][0], block)
+        self.assertEqual(direct2["settings"]["finalRules"][1]["action"], "allow")
         self.assertNotIn("settings", out["outbounds"][0].get("settings", {}).get("finalRules", {}))
         self.assertNotIn("finalRules", cfg["outbounds"][1].get("settings", {}))  # input untouched
         again = mkjson.sanitize_provider(out)

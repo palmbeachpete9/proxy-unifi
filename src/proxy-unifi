@@ -1476,6 +1476,8 @@ disable_refresh_timer() {
 
 disable_guard_timer() {
     systemctl disable --now "$GUARD_SERVICE_NAME.timer" >/dev/null 2>&1 || true
+    # Waits for a run under way: it could put the guard back after fw_unlock.
+    systemctl stop "$GUARD_SERVICE_NAME.service" >/dev/null 2>&1 || true
     rm -f "$GUARD_SERVICE_FILE" "$GUARD_TIMER_FILE"
     systemctl daemon-reload >/dev/null 2>&1 || true
 }
@@ -5027,10 +5029,10 @@ cmd_uninstall() {
     done
     systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null \
         && fatal "service is still running; refusing to remove its unit"
+    disable_guard_timer
     ingress_down                    # the stop hook already did; this covers a killed core
     fw_unlock                       # drop the userspace-core firewall guard, if any
     rm -rf "$INGRESS_RUN"
-    disable_guard_timer
     systemctl disable --now "$FB_SERVICE_NAME.timer" "$SERVICE_NAME-autoupdate.timer" >/dev/null 2>&1 || true
     rm -f "$SERVICE_FILE" "$REFRESH_SERVICE_FILE" "$REFRESH_TIMER_FILE" "$ONBOOT_DST" \
         "$FB_SERVICE_FILE" "$FB_TIMER_FILE" "$AU_SERVICE_FILE" "$AU_TIMER_FILE"
