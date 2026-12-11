@@ -580,8 +580,22 @@ grep -q '^AUTO_UPDATE="on"' "$T/root/etc/settings.env"
 menu_status | grep -q '^updates:   automatic on'
 printf '20\n4\n2\n\n0\n' | menu_input >/dev/null
 grep -q '^AUTO_UPDATE="off"' "$T/root/etc/settings.env"
+# UniFi OS & Applications updates (Updates 6) are set from the menu only.
+printf '20\n6\n2\n1\nUpdates.Example.com\n\n0\n' | menu_input >/dev/null 2>&1
+grep -q '^GW_ROUTES_DOMAINS="fw-update.ui.com,.*,updates.example.com"' "$T/root/etc/settings.env"
+grep -q 'fw-download.ubnt.com' "$T/root/etc/settings.env"
+printf '20\n6\n2\n2\n9\n\n0\n' | menu_input >/dev/null 2>&1        # the 9th: the one added
+if grep -q 'updates.example.com' "$T/root/etc/settings.env"; then exit 1; fi
+printf '20\n6\n2\n2\n\n\n0\n' | menu_input > "$T/gw.out" 2>&1     # Enter keeps the list
+grep -q 'Unchanged' "$T/gw.out"
+printf '20\n6\n3\n2\n\n0\n' | menu_input >/dev/null 2>&1
+grep -q '^GW_ROUTES_FAIL_CLOSED="on"' "$T/root/etc/settings.env"
+printf '20\n6\n1\n7\n\n0\n' | menu_input > "$T/gw.out" 2>&1
+grep -q 'invalid choice' "$T/gw.out"
+grep -q '^GW_ROUTES="off"' "$T/root/etc/settings.env"
 # Every submenu offers 0. Back, and 0 changes nothing.
-for _keys in '2' '2\n1' '3' '4' '9' '11' '20' '2\n8' '2\n8\n1' '9\n4' '9\n5' '9\n7' '20\n4' '3\n5'; do
+for _keys in '2' '2\n1' '3' '4' '9' '11' '20' '2\n8' '2\n8\n1' '9\n4' '9\n5' '9\n7' '20\n4' '3\n5' \
+    '20\n6' '20\n6\n1' '20\n6\n2' '20\n6\n2\n2' '20\n6\n3'; do
     printf '%b\n0\n\n0\n' "$_keys" | menu_input > "$T/back.out" 2>&1
     grep -q '^ *0\. Back$' "$T/back.out" || { echo "no 0. Back after: $_keys"; exit 1; }
 done

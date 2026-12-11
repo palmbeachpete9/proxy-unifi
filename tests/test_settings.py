@@ -22,7 +22,7 @@ def function(name):
 
 
 FUNCTIONS = "".join(function(name) for name in (
-    "settings_defaults", "_uint", "_in_range", "load_settings", "atomic_write",
+    "settings_defaults", "_uint", "_in_range", "_gw_domains", "load_settings", "atomic_write",
     "save_settings", "cleanup_traps", "menu_still_shown", "locked_call", "_fallback_timing_ok", "fallback_set_timing",
     "fallback_install", "fallback_toggle_return", "fallback_switch", "fallback_set",
     "sub_set_interval", "_sub_check_ua", "sub_set_user_agent",
@@ -31,6 +31,8 @@ FUNCTIONS = "".join(function(name) for name in (
 COMMITTED = {
     "WG_LISTEN": "127.0.0.2", "WG_PORT": "51822", "WG_MTU": "1400",
     "WG_KEEPALIVE": "30", "INGRESS": "userspace", "LAN_ROUTE": "off",
+    "GW_ROUTES": "on", "GW_ROUTES_DOMAINS": "updates.example.com,packages.example.com",
+    "GW_ROUTES_FAIL_CLOSED": "on",
     "XRAY_ADDR": "10.8.0.1/32", "UNIFI_ADDR": "10.8.0.2/32",
     "INNER_DNS": "1.1.1.1", "LOGLEVEL": "error", "PING_MODE": "head",
     "PING_URL": "https://example.com/health", "PING_TIMEOUT": "9",
