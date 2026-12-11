@@ -129,6 +129,7 @@ GW_DNSMASQ_LEGACY_DIR="/run/dnsmasq.conf.d"
 GW_DNSMASQ_DROP_IN="99-proxy-unifi-gw.conf"
 GW_STATE="$INGRESS_RUN/gw-routes"
 GW_ERROR="$INGRESS_RUN/gw-routes.error"
+GW_REFUSED="$INGRESS_RUN/gw-routes.refused"   # a drop-in dnsmasq did not come back with
 
 SUB_USER_AGENT_DEFAULT="Happ/2.0"
 SUB_USER_AGENT_LEGACY_DEFAULT="proxy-unifi/1.1"
@@ -144,7 +145,10 @@ settings_defaults() {
     INGRESS="userspace"           # kernel | userspace (see "Kernel WireGuard ingress")
     LAN_ROUTE="off"               # route Policy Table traffic without encrypting it (needs INGRESS=kernel)
     GW_ROUTES="off"
-    GW_ROUTES_DOMAINS_DEFAULT="fw-update.ui.com,fw-download.ui.com,apt.artifacts.ui.com"
+    # UniFi OS: the update check (fw-update.*) and the firmware files (all of them
+    # on fw-download.ubnt.com). Applications: the apt channels, whose packages
+    # download from JFrog's S3 bucket.
+    GW_ROUTES_DOMAINS_DEFAULT="fw-update.ui.com,fw-update.ubnt.com,fw-download.ui.com,fw-download.ubnt.com,apt.artifacts.ui.com,apt-beta.artifacts.ui.com,apt-release-candidate.artifacts.ui.com,jfrog-prod-usw2-shared-oregon-main.s3.amazonaws.com"
     GW_ROUTES_DOMAINS="$GW_ROUTES_DOMAINS_DEFAULT"
     GW_ROUTES_FAIL_CLOSED="off"
     XRAY_ADDR="10.7.0.1/32"
@@ -185,27 +189,22 @@ need_root() {
 _uint() { case "$1" in ""|*[!0-9]*) return 1;; *) return 0;; esac; }
 _in_range() { _uint "$1" && [ "$1" -ge "$2" ] && [ "$1" -le "$3" ]; }   # <value> <min> <max>
 
-_gw_domains() {
-    py - "$1" <<'PYEOF'
-import re, socket, sys
-
-domains = []
-for domain in sys.argv[1].split(","):
-    domain = domain.strip(" \t").lower().removesuffix(".")
-    labels = domain.split(".")
-    if len(domain) > 253 or len(labels) < 2 or labels[-1].isdigit():
-        sys.exit(1)
-    if not all(re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label)
-               for label in labels):
-        sys.exit(1)
-    try:
-        socket.inet_aton(domain)
-    except OSError:
-        domains.append(domain)
-    else:
-        sys.exit(1)
-print(",".join(dict.fromkeys(domains)))
-PYEOF
+# Comma-separated host names, lowercased, deduplicated; status 1 when any is
+# not a plain DNS name. awk, not Python: load_settings runs on every call.
+_gw_domains() {   # <names>
+    printf '%s\n' "$1" | LC_ALL=C awk '
+        NR > 1 { bad = 1; exit }
+        { n = split(tolower($0), items, ",")
+          for (i = 1; i <= n; i++) {
+              d = items[i]; gsub(/^[ \t]+|[ \t]+$/, "", d); sub(/\.$/, "", d)
+              if (length(d) > 253 || d !~ /^[a-z0-9.-]+$/) { bad = 1; exit }
+              m = split(d, labels, ".")
+              if (m < 2 || labels[m] ~ /^[0-9]+$/) { bad = 1; exit }
+              for (j = 1; j <= m; j++)
+                  if (length(labels[j]) > 63 || labels[j] !~ /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/) { bad = 1; exit }
+              if (!(d in seen)) { seen[d] = 1; out = out (out == "" ? "" : ",") d }
+          } }
+        END { if (bad || out == "") exit 1; print out }'
 }
 
 load_settings() {
@@ -572,10 +571,12 @@ restore_transaction_files() {
 restore_runtime_state() {
     _state="$1"
     if [ -f "$_state/gateway-routes" ]; then
+        # Never fail a recovery over these routes: a failure would stop every
+        # later command, turning them off included. The guard retries them.
         settings_defaults
         load_settings
-        gw_routes_reconcile "$(_unit_state)"
-        return
+        gw_routes_reconcile "$(_unit_state)" || true
+        return 0
     fi
     # Render from the restored settings, not the failed operation's values in memory.
     load_settings
@@ -628,7 +629,7 @@ recover_transaction() {
     c_ylw "Recovering an interrupted proxy-unifi state transaction."
     restore_transaction_files "$_recover" \
         || fatal "could not recover interrupted state transaction"
-    restore_runtime_state "$_recover" || fatal "could not restore interrupted transaction runtime state"
+    restore_runtime_state "$_recover"
     rm -f "$TXN_MARKER" || fatal "could not clear recovered transaction marker"
     fsync_dir "$TXN_ROOT" || fatal "could not persist transaction recovery"
     rm -rf "$_recover"
@@ -675,7 +676,7 @@ txn_rollback() {
     [ -n "$TXN_DIR" ] || return 0
     _rollback="$TXN_DIR"
     restore_transaction_files "$_rollback" || return 1
-    restore_runtime_state "$_rollback" || return 1
+    restore_runtime_state "$_rollback"
     rm -f "$TXN_MARKER" || return 1
     fsync_dir "$TXN_ROOT" || return 1
     rm -rf "$_rollback"
@@ -1634,6 +1635,13 @@ _gw_dnsmasq_dir() {
     else printf '%s\n' "$GW_DNSMASQ_LEGACY_DIR"; fi
 }
 
+# The dnsmasq that reads the drop-in directory; every dnsmasq when none names it.
+_gw_dnsmasq_pids() {
+    _gw_dnsmasq_ps | awk -v dir="$GW_DNSMASQ_DIR" '
+        { all = all " " $1 } index($0, dir) { own = own " " $1 }
+        END { out = (own != "" ? own : all); sub(/^ /, "", out); print out }'
+}
+
 _gw_dnsmasq_reload() {   # <systemd or the current dnsmasq PIDs>
     if [ "$1" = systemd ]; then
         systemctl restart dnsmasq.service >/dev/null 2>&1
@@ -1641,7 +1649,7 @@ _gw_dnsmasq_reload() {   # <systemd or the current dnsmasq PIDs>
     fi
     for _gd_pid in $1; do kill -TERM "$_gd_pid" 2>/dev/null || return 1; done
     # ubios-udapi-server supervises dnsmasq and starts it again after TERM.
-    for _gd_wait in 1 2 3; do
+    for _gd_wait in 1 2 3 4 5 6 7 8 9 10; do
         sleep 1
         if _gw_dnsmasq_ps | awk -v old="$1" '
             BEGIN { n = split(old, pids, /[[:space:]]+/); for (i = 1; i <= n; i++) previous[pids[i]] = 1 }
@@ -1661,7 +1669,7 @@ _gw_dnsmasq_apply() {   # <complete drop-in content, or empty to remove>
     if have systemctl && systemctl is-active --quiet dnsmasq.service 2>/dev/null; then
         _gd_restart=systemd
     else
-        _gd_restart="$(_gw_dnsmasq_ps | awk '{ print $1 }')"
+        _gd_restart="$(_gw_dnsmasq_pids)"
         [ -n "$_gd_restart" ] || return 1
     fi
     if [ -n "$1" ]; then
@@ -1671,13 +1679,15 @@ _gw_dnsmasq_apply() {   # <complete drop-in content, or empty to remove>
     _gw_dnsmasq_reload "$_gd_restart" && return 0
     # Teardown must leave the drop-in deleted even when the reload fails.
     [ -n "$1" ] || return 1
+    # Not again on every guard run: each try restarts the LAN's DNS.
+    printf '%s\n' "$1" | atomic_write "$GW_REFUSED" 644 || true
     if [ -n "$_gd_old" ]; then
         printf '%s\n' "$_gd_old" | atomic_write "$GW_DNSMASQ_CONF" 644 || return 1
     else
         rm -f "$GW_DNSMASQ_CONF" || return 1
     fi
     if [ "$_gd_restart" != systemd ]; then
-        _gd_restart="$(_gw_dnsmasq_ps | awk '{ print $1 }')"
+        _gd_restart="$(_gw_dnsmasq_pids)"
     fi
     [ -z "$_gd_restart" ] || _gw_dnsmasq_reload "$_gd_restart" || true
     return 1
@@ -1707,7 +1717,7 @@ gw_routes_down() {
         return
     fi
     _gw_kernel_down
-    rm -f "$GW_STATE" || _gd_error="${_gd_error:-could not remove gateway routing state}"
+    rm -f "$GW_STATE" "$GW_REFUSED" || _gd_error="${_gd_error:-could not remove gateway routing state}"
     if [ -n "$_gd_error" ]; then _gw_error "$_gd_error"; return 1; fi
     rm -f "$GW_ERROR"
 }
@@ -1782,17 +1792,9 @@ _gw_route_path() {   # <unit state> <live WireGuard client interface or empty>
     iptables -w -t nat -F "$GW_NAT_CHAIN"
 }
 
-_gw_inner_dns() {
-    py - "$INNER_DNS" <<'PYEOF'
-import ipaddress, sys
-
-for item in sys.argv[1].split(","):
-    try:
-        print(ipaddress.IPv4Address(item))
-    except ipaddress.AddressValueError:
-        continue
-    break
-PYEOF
+_gw_inner_dns() {   # the first IPv4 tunnel resolver, if any
+    printf '%s\n' "$INNER_DNS" | tr ',' '\n' | awk -F. '
+        NF == 4 && $0 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && $1 < 256 && $2 < 256 && $3 < 256 && $4 < 256 { print; exit }'
 }
 
 gw_routes_reconcile() {   # <unit state>
@@ -1822,19 +1824,24 @@ _gw_reconcile() {   # <unit state>
         _gw_error "could not create gateway DNS address sets"; return 1
     fi
 
+    # These names resolve through the tunnel whenever the UniFi client exists, up
+    # or not: Ubiquiti answers by the resolver's region (a geo-block address),
+    # and a drop-in that followed the tunnel's health would restart the LAN's
+    # dnsmasq on every change.
+    _gw_dns_if="$(unifi_client_if)"
     _gw_if=""
     _gw_state=inactive
     if [ "$1" = active ] && service_healthy; then
         _gw_state=active
-        _gw_if="$(unifi_client_if)"
+        _gw_if="$_gw_dns_if"
         if [ -n "$_gw_if" ] && [ -z "$(ip -o link show dev "$_gw_if" up 2>/dev/null)" ]; then _gw_if=""; fi
     fi
     _gw_names="$(printf '%s' "$GW_ROUTES_DOMAINS" | tr ',' '/')"
     _gw_ipset="ipset=/$_gw_names/$GW_SET_V4,$GW_SET_V6"
     _gw_conf="$_gw_ipset"
-    if [ -n "$_gw_if" ]; then
+    if [ -n "$_gw_dns_if" ]; then
         _gw_dns="$(_gw_inner_dns)" || { _gw_error "could not read tunnel DNS settings"; return 1; }
-        [ -z "$_gw_dns" ] || _gw_conf="$(printf '%s\nserver=/%s/%s@%s' "$_gw_ipset" "$_gw_names" "$_gw_dns" "$_gw_if")"
+        [ -z "$_gw_dns" ] || _gw_conf="$(printf '%s\nserver=/%s/%s@%s' "$_gw_ipset" "$_gw_names" "$_gw_dns" "$_gw_dns_if")"
     fi
     _gw_domains_changed=0
     if [ -f "$GW_DNSMASQ_CONF" ] && ! grep -Fxq "$_gw_ipset" "$GW_DNSMASQ_CONF"; then
@@ -1856,6 +1863,9 @@ _gw_reconcile() {   # <unit state>
     if ! _gw_ipv6_rules || ! _gw_output_rules; then
         _gw_error "could not install gateway OUTPUT rules"; return 1
     fi
+    if [ -f "$GW_REFUSED" ] && [ "$(cat "$GW_REFUSED")" = "$_gw_conf" ]; then
+        _gw_error "dnsmasq did not come back with these routes; change a setting to try again"; return 1
+    fi
     _gw_dnsmasq_apply "$_gw_conf" \
         || { _gw_error "could not apply gateway routes to dnsmasq"; return 1; }
     if [ "$_gw_domains_changed" = 1 ]; then
@@ -1869,16 +1879,14 @@ _gw_reconcile() {   # <unit state>
 
 gw_routes_status() {
     if [ "$GW_ROUTES" = off ]; then
-        echo "gw routes: disabled, fail-closed=$GW_ROUTES_FAIL_CLOSED, domains=$GW_ROUTES_DOMAINS"
+        echo "unifi updates: direct (Updates > 6 sends them through the proxy)"
     else
         _gs_path="$(ip route show table "$GW_TABLE" 2>/dev/null | awk '
             $1 == "default" && / metric 10( |$)/ {
                 for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit }
             }')"
-        if [ -z "$_gs_path" ]; then
-            if [ "$GW_ROUTES_FAIL_CLOSED" = on ]; then _gs_path="down (fail-closed)"
-            else _gs_path="down (fail-open)"; fi
-        fi
+        [ -n "$_gs_path" ] || _gs_path="proxy down"
+        if [ "$GW_ROUTES_FAIL_CLOSED" = on ]; then _gs_down=blocked; else _gs_down="normal internet"; fi
         _gs_ipv6="disabled"
         if _ipv6_enabled; then
             if ip6tables -w -C OUTPUT -j "$GW_V6_CHAIN" 2>/dev/null \
@@ -1889,9 +1897,9 @@ gw_routes_status() {
         fi
         _gs_v4="$(ipset list "$GW_SET_V4" 2>/dev/null | awk '/^Number of entries:/ { print $4 }')"
         _gs_v6="$(ipset list "$GW_SET_V6" 2>/dev/null | awk '/^Number of entries:/ { print $4 }')"
-        echo "gw routes: enabled, $_gs_path, fail-closed=$GW_ROUTES_FAIL_CLOSED, domains=$GW_ROUTES_DOMAINS, resolved IPv4=${_gs_v4:-0} IPv6=${_gs_v6:-0}, IPv6 policy: $_gs_ipv6"
+        echo "unifi updates: via $_gs_path (when down: $_gs_down), $(printf '%s\n' "$GW_ROUTES_DOMAINS" | tr ',' '\n' | wc -l | tr -d ' ') domains, addresses seen IPv4 ${_gs_v4:-0} IPv6 ${_gs_v6:-0}, IPv6: $_gs_ipv6"
     fi
-    if [ -s "$GW_ERROR" ]; then c_ylw "gw routes error: $(cat "$GW_ERROR")"; fi
+    if [ -s "$GW_ERROR" ]; then c_ylw "unifi updates error: $(cat "$GW_ERROR")"; fi
 }
 
 # --------------------------------------------------------------------------
@@ -3097,17 +3105,22 @@ cmd_set() {
     load_settings
     key="$1"; val="$2"
     case "$key" in
-        gw-routes|gw-domains|gw-fail-closed)
+        gw-routes|gw-fail-closed|gw-domain-add|gw-domain-remove|gw-domains-reset)
             case "$key:$val" in
                 gw-routes:on|gw-routes:off) GW_ROUTES="$val" ;;
                 gw-fail-closed:on|gw-fail-closed:off) GW_ROUTES_FAIL_CLOSED="$val" ;;
-                gw-domains:)
-                    GW_ROUTES_DOMAINS="$GW_ROUTES_DOMAINS_DEFAULT" ;;
-                gw-domains:*)
-                    GW_ROUTES_DOMAINS="$(_gw_domains "$val")" \
-                        || fatal "gw-domains must be comma-separated fully qualified hostnames" ;;
-                *) fatal "$key must be on|off" ;;
+                gw-domains-reset:*) GW_ROUTES_DOMAINS="$GW_ROUTES_DOMAINS_DEFAULT" ;;
+                gw-domain-add:?*)
+                    GW_ROUTES_DOMAINS="$(_gw_domains "$GW_ROUTES_DOMAINS,$val")" \
+                        || fatal "'$val' is not a domain name like fw-download.ubnt.com" ;;
+                gw-domain-remove:?*)
+                    _gs_left="$(printf '%s\n' "$GW_ROUTES_DOMAINS" | tr ',' '\n' | grep -vxF "$val" | paste -sd, -)"
+                    [ "$_gs_left" != "$GW_ROUTES_DOMAINS" ] || fatal "$val is not in the list"
+                    [ -n "$_gs_left" ] || fatal "keep at least one domain, or turn the routes off"
+                    GW_ROUTES_DOMAINS="$_gs_left" ;;
+                *) fatal "unknown value for $key" ;;
             esac
+            rm -f "$GW_REFUSED"        # a setting changed: dnsmasq may be tried again
             txn_begin gateway-routes
             save_settings
             if ! gw_routes_reconcile "$(_unit_state)"; then
@@ -3411,6 +3424,7 @@ menu_updates() {
     echo " 3. Update geo files"
     echo " 4. Manage automatic updates"
     echo " 5. Version info"
+    echo " 6. UniFi OS & Applications updates"
     echo " 0. Back"
     printf 'Choice: '; read -r _mu || true
     echo
@@ -3428,6 +3442,7 @@ menu_updates() {
                1) locked_call cmd_set auto-update on ;; 2) locked_call cmd_set auto-update off ;;
                0) : ;; "") c_ylw "Unchanged." ;; *) c_red "invalid choice" ;;
            esac ;;
+        6) menu_gw_routes ;;
         5) echo "proxy-unifi: $(installed_version_text)"
            if [ -x "$XRAY" ]; then core_version "$XRAY"; else c_ylw "xray-core: not installed"; fi
            if [ -x "$SBIN" ]; then core_version "$SBIN"; else c_ylw "sing-box: not installed"; fi
@@ -3436,6 +3451,75 @@ menu_updates() {
         *) c_red "invalid choice" ;;
     esac
     return 0
+}
+
+# Updates 6: the gateway's own UniFi OS and application downloads through the proxy.
+menu_gw_routes() {
+    load_settings
+    if [ "$GW_ROUTES_FAIL_CLOSED" = on ]; then _mg_down="blocked"; else _mg_down="normal internet"; fi
+    echo "UniFi OS & Applications updates:"
+    echo "Sends the gateway's own update checks and downloads through the proxy."
+    echo "Its other traffic and the LAN keep their routes."
+    echo
+    echo " 1. On / Off               (current: $GW_ROUTES)"
+    echo " 2. Domains                ($(printf '%s\n' "$GW_ROUTES_DOMAINS" | tr ',' '\n' | wc -l | tr -d ' ') in the list)"
+    echo " 3. When the proxy is down (current: $_mg_down)"
+    echo " 0. Back"
+    printf 'Choice: '; read -r _mg || true
+    echo
+    case "${_mg:-0}" in
+        1) echo " 1. On"
+           echo " 2. Off"
+           echo " 0. Back"
+           printf 'Choice [Enter = unchanged]: '; read -r _v || true
+           case "${_v:-}" in
+               1) locked_call cmd_set gw-routes on ;; 2) locked_call cmd_set gw-routes off ;;
+               0) : ;; "") c_ylw "Unchanged." ;; *) c_red "invalid choice" ;;
+           esac ;;
+        2) menu_gw_domains ;;
+        3) echo "While the proxy is down, connections to these domains:"
+           echo " 1. Use the normal internet"
+           echo " 2. Are blocked"
+           echo " 0. Back"
+           printf 'Choice [Enter = unchanged]: '; read -r _v || true
+           case "${_v:-}" in
+               1) locked_call cmd_set gw-fail-closed off ;; 2) locked_call cmd_set gw-fail-closed on ;;
+               0) : ;; "") c_ylw "Unchanged." ;; *) c_red "invalid choice" ;;
+           esac ;;
+        0|"") : ;;
+        *) c_red "invalid choice" ;;
+    esac
+}
+
+menu_gw_domains() {
+    echo "Sent through the proxy (with their subdomains):"
+    printf '%s\n' "$GW_ROUTES_DOMAINS" | tr ',' '\n' | sed 's/^/   - /'
+    echo
+    echo " 1. Add a domain"
+    echo " 2. Remove a domain"
+    echo " 3. Restore the defaults"
+    echo " 0. Back"
+    printf 'Choice: '; read -r _v || true
+    echo
+    case "${_v:-0}" in
+        1) printf 'Domain to add [Enter = unchanged]: '; read -r _d || true
+           if [ -n "${_d:-}" ]; then locked_call cmd_set gw-domain-add "$_d"; else c_ylw "Unchanged."; fi ;;
+        2) printf '%s\n' "$GW_ROUTES_DOMAINS" | tr ',' '\n' | awk '{ printf " %d. %s\n", NR, $0 }'
+           echo " 0. Back"
+           printf 'Domain to remove [Enter = unchanged]: '; read -r _d || true
+           case "${_d:-}" in
+               0) : ;; "") c_ylw "Unchanged." ;;
+               *) _dn=""
+                  if _uint "$_d"; then
+                      _dn="$(printf '%s\n' "$GW_ROUTES_DOMAINS" | tr ',' '\n' | sed -n "${_d}p")"
+                  fi
+                  if [ -n "$_dn" ]; then locked_call cmd_set gw-domain-remove "$_dn"
+                  else c_red "invalid choice"; fi ;;
+           esac ;;
+        3) locked_call cmd_set gw-domains-reset - ;;
+        0|"") : ;;
+        *) c_red "invalid choice" ;;
+    esac
 }
 
 menu_bench() {
@@ -4123,9 +4207,6 @@ menu_wg_settings() {
     echo "  5. LAN route       (current: $LAN_ROUTE)"
     echo "  6. Keepalive       (current: ${WG_KEEPALIVE}s)"
     echo "  7. Log level       (current: $LOGLEVEL)"
-    echo "  8. Gateway domain routes (current: $GW_ROUTES)"
-    echo "  9. Gateway domains       (current: $GW_ROUTES_DOMAINS)"
-    echo " 10. Gateway fail-closed   (current: $GW_ROUTES_FAIL_CLOSED)"
     echo "  0. Back"
     [ "$(current_engine)" != awg ] || echo "     (4 and 5 take effect with Xray and sing-box nodes, not AmneziaWG.)"
     printf 'Choice: '
@@ -4169,12 +4250,6 @@ menu_wg_settings() {
                5) locked_call cmd_set loglevel none ;;
                0) : ;; "") c_ylw "Unchanged." ;; *) c_red "invalid choice" ;;
            esac ;;
-        8|10) if [ "$_w" = 8 ]; then _wk=gw-routes; _wc="$GW_ROUTES"
-              else _wk=gw-fail-closed; _wc="$GW_ROUTES_FAIL_CLOSED"; fi
-              printf '%s (on/off) [%s]: ' "$_wk" "$_wc"; read -r _v || true
-              if [ -n "${_v:-}" ]; then locked_call cmd_set "$_wk" "$_v"; else c_ylw "Unchanged."; fi ;;
-        9) printf 'Gateway domains (comma-separated, empty resets to default): '
-           if IFS= read -r _v; then locked_call cmd_set gw-domains "$_v"; fi ;;
         0|"") : ;;
         *) c_red "invalid choice" ;;
     esac
@@ -5429,7 +5504,7 @@ cmd_uninstall() {
     disable_guard_timer
     ingress_down                    # the stop hook already did; this covers a killed core
     fw_unlock                       # drop the userspace-core firewall guard, if any
-    gw_routes_down || fatal "could not clean up gateway domain routes; see $GW_ERROR"
+    gw_routes_down || err "could not fully remove the UniFi update routes: $(cat "$GW_ERROR" 2>/dev/null)"
     rm -rf "$INGRESS_RUN"
     systemctl disable --now "$FB_SERVICE_NAME.timer" "$SERVICE_NAME-autoupdate.timer" >/dev/null 2>&1 || true
     rm -f "$SERVICE_FILE" "$REFRESH_SERVICE_FILE" "$REFRESH_TIMER_FILE" "$ONBOOT_DST" \
@@ -5447,12 +5522,12 @@ cmd="${1:-}"
 if [ $# -ge 1 ]; then shift; fi
 case "$cmd" in
     ""|_fw-lock|_fw-unlock|_ingress-up|_ingress-down|_gw-down) : ;;
-    set) need_root ;;
     # sub-refresh-auto takes the lock only to install each downloaded catalog;
     # the watchdog's calls never wait for it, and an automatic update leaves it
     # to the installer.
     sub-refresh-auto|_fallback-probe|fallback-check|_auto-update) need_root ;;
-    # The guard timer's 30 s runs skip a held lock: that operation restarts what it changes.
+    # While another operation holds the lock, the guard timer's 30 s run only puts
+    # back a dropped listener guard: that operation restarts what it changes.
     _fw-reconcile) need_root; if lock_busy; then FW_BUSY=1; else acquire_lock; recover_transaction; fi ;;
     _update|install-binary|install-service|boot-recover|_fallback-apply)
         need_root; acquire_lock; recover_transaction ;;
@@ -5460,14 +5535,8 @@ case "$cmd" in
 esac
 load_settings
 case "$cmd" in
+    # Everything people do is in the menu.
     "")           cmd_menu ;;
-    set)
-        case "${1:-}" in
-            gw-routes|gw-domains|gw-fail-closed)
-                [ "$#" -eq 2 ] || fatal "usage: proxy set $1 VALUE"
-                locked_call cmd_set "$1" "$2" ;;
-            *) fatal "usage: proxy set {gw-routes|gw-domains|gw-fail-closed} VALUE" ;;
-        esac ;;
     # Internal hooks: install.sh, the boot hook, the systemd units and timers.
     # _fw-lock is deliberately fail-closed for sing-box/amnezia-box, while
     # _fw-unlock is cleanup-only. _ingress-up never fails a start over the

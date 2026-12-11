@@ -14,7 +14,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = (ROOT / "src" / "proxy-unifi").read_text(encoding="utf-8")
 SHELLS = list(dict.fromkeys(filter(None, (shutil.which("sh"), shutil.which("dash")))))
-DEFAULT_DOMAINS = "fw-update.ui.com,fw-download.ui.com,apt.artifacts.ui.com"
+DEFAULT_DOMAINS = "fw-update.ui.com,fw-update.ubnt.com,fw-download.ui.com,fw-download.ubnt.com,apt.artifacts.ui.com,apt-beta.artifacts.ui.com,apt-release-candidate.artifacts.ui.com,jfrog-prod-usw2-shared-oregon-main.s3.amazonaws.com"
 OUT, NAT, V6 = "PROXY_UNIFI_GW", "PROXY_UNIFI_GW_NAT", "PROXY_UNIFI_GW6"
 OWNER = ["-m", "owner", "--uid-owner", "proxy-test", "-j", "RETURN"]
 LOOPBACK = ["-o", "lo", "-j", "RETURN"]
@@ -42,6 +42,7 @@ FUNCTIONS = "\n".join(function(name) for name in (
     "_gw_dnsmasq_reload", "_gw_dnsmasq_apply", "gw_routes_down", "_gw_kernel_down", "_gw_output_jump",
     "_gw_output_rules", "_gw_ipv6_rules", "_gw_route_path", "_gw_inner_dns",
     "gw_routes_reconcile", "_gw_reconcile", "gw_routes_status", "cmd_set", "cmd_status",
+    "_gw_dnsmasq_pids", "recover_transaction",
 ))
 
 MOCK = r'''#!/usr/bin/env python3
@@ -322,20 +323,32 @@ gw_routes_reconcile() {
 gw_routes_status() { :; }
 cmd_set "$@"
 '''
+                added = DEFAULT_DOMAINS + ",updates.example.com"
                 for args, expected in (
                     (("gw-routes", "on"), f"active:on:{DEFAULT_DOMAINS}:off"),
-                    (("gw-domains", " Updates.EXAMPLE.com "), "active:on:updates.example.com:off"),
-                    (("gw-fail-closed", "on"), "active:on:updates.example.com:on"),
-                    (("gw-domains", ""), f"active:on:{DEFAULT_DOMAINS}:on"),
+                    (("gw-domain-add", " Updates.EXAMPLE.com "), f"active:on:{added}:off"),
+                    (("gw-domain-add", "fw-update.ui.com"), f"active:on:{added}:off"),
+                    (("gw-fail-closed", "on"), f"active:on:{added}:on"),
+                    (("gw-domain-remove", "fw-update.ui.com"),
+                     "active:on:" + added.replace("fw-update.ui.com,", "") + ":on"),
+                    (("gw-domains-reset", "-"), f"active:on:{DEFAULT_DOMAINS}:on"),
                 ):
                     self.assertEqual(self.checked(f, body, *args), expected + "\n")
                 before = f.settings.read_text()
-                for args in (("gw-routes", "auto"), ("gw-fail-closed", ""), ("gw-domains", "*.ui.com")):
-                    self.assertEqual(f.run(body, *args).returncode, 9)
+                for args in (("gw-routes", "auto"), ("gw-fail-closed", ""), ("gw-domain-add", "*.ui.com"),
+                             ("gw-domain-add", ""), ("gw-domain-remove", "absent.example.com")):
+                    self.assertEqual(f.run(body, *args).returncode, 9, args)
                     self.assertEqual(f.settings.read_text(), before)
                 self.assertEqual(f.state["calls"], [
                     ["systemctl", "show", "-p", "ActiveState", "proxy-unifi.service"]
-                ] * 4)
+                ] * 6)
+                # The typed command's whole-list key is gone.
+                self.assertNotEqual(f.run(body, "gw-domains", "example.com").returncode, 0)
+                self.assertEqual(f.settings.read_text(), before)
+                f.settings.write_text('GW_ROUTES_DOMAINS="only.example.com"\n')
+                result = f.run(body, "gw-domain-remove", "only.example.com")
+                self.assertEqual(result.returncode, 9)
+                self.assertIn("keep at least one domain", result.stderr)
 
     def test_dnsmasq_forwarding_and_idempotence(self):
         for shell in SHELLS:
@@ -354,10 +367,11 @@ cmd_set "$@"
                 self.checked(f, body, "2001:db8::1")
                 self.assertEqual(f.conf.read_text(), CONF)
                 self.checked(f, body, dns)
+                # A tunnel that goes down keeps the lookups on it: no dnsmasq restart.
                 f.update(wg_up=False)
-                self.checked(f, body, dns)
-                self.assertEqual(f.conf.read_text(), CONF)
-                self.assertEqual(f.state["restarts"], [CONF + SERVER, CONF, CONF + SERVER, CONF])
+                self.checked(f, body, dns, HEALTHY="off")
+                self.assertEqual(f.conf.read_text(), CONF + SERVER)
+                self.assertEqual(f.state["restarts"], [CONF + SERVER, CONF, CONF + SERVER])
 
     def test_supervised_dnsmasq_directory_detection_restart_and_cleanup(self):
         for shell in SHELLS:
@@ -406,10 +420,17 @@ sleep() { echo "$*" >> "$WORK/sleeps"; }
                 self.assertEqual((f.work / "signals").read_text(), "-TERM 1234\n")
                 self.assertEqual(f.state["restarts"], [])
 
-                result = f.run(mocks + 'GW_ROUTES=on\ngw_routes_reconcile inactive', **env, RESPAWN="off")
+                change = mocks + 'GW_ROUTES=on GW_ROUTES_DOMAINS=other.example.com\ngw_routes_reconcile active'
+                result = f.run(change, **env, RESPAWN="off")
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual((dhcp / named).read_text(), previous)
-                self.assertEqual((f.work / "sleeps").read_text().splitlines(), ["1"] * 7)
+                self.assertEqual((f.work / "sleeps").read_text().splitlines(), ["1"] * 21)
+                # The guard's next runs do not restart the LAN's DNS for the same drop-in again.
+                signals = (f.work / "signals").read_text()
+                result = f.run(change, **env, RESPAWN="off")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual((f.work / "signals").read_text(), signals)
+                self.assertIn("did not come back", f.error.read_text())
 
                 (legacy / named).write_text("stale config\n")
                 self.checked(f, mocks + "gw_routes_down", **env)
@@ -435,17 +456,18 @@ sleep() { echo "$*" >> "$WORK/sleeps"; }
                 self.assertEqual(f.state["restarts"], [CONF + SERVER, CONF])
                 error = "could not apply gateway routes to dnsmasq"
                 self.assertEqual(f.error.read_text(), error + "\n")
-                self.assertIn("gw routes error: " + error, self.checked(f, "GW_ROUTES=on\ncmd_status"))
+                self.assertIn("unifi updates error: " + error, self.checked(f, "GW_ROUTES=on\ncmd_status"))
 
     def test_paths_policy_routes_exemptions_and_status(self):
         def status(path, fail_closed="off"):
-            return (f"gw routes: enabled, {path}, fail-closed={fail_closed}, domains={DEFAULT_DOMAINS}, "
-                    "resolved IPv4=0 IPv6=0, IPv6 policy: disabled")
+            down = "blocked" if fail_closed == "on" else "normal internet"
+            return (f"unifi updates: via {path} (when down: {down}), 8 domains, "
+                    "addresses seen IPv4 0 IPv6 0, IPv6: disabled")
 
         for shell in SHELLS:
             with self.subTest(shell=shell):
                 f = Fixture(self, shell)
-                self.assertIn(f"gw routes: disabled, fail-closed=off, domains={DEFAULT_DOMAINS}",
+                self.assertIn("unifi updates: direct (Updates > 6 sends them through the proxy)",
                               self.checked(f, "cmd_status").splitlines())
                 f.update(lan_up=True)
                 out = self.checked(f, "GW_ROUTES=on LAN_ROUTE=on\n: > \"$INGRESS_ACTIVE\"\n"
@@ -481,12 +503,12 @@ sleep() { echo "$*" >> "$WORK/sleeps"; }
                 f.update(unit="inactive")
                 out = self.checked(f, "GW_ROUTES=on GW_ROUTES_FAIL_CLOSED=on\n"
                                       "gw_routes_reconcile inactive\ncmd_status")
-                self.assertIn(status("down (fail-closed)", "on"), out.splitlines())
+                self.assertIn(status("proxy down", "on"), out.splitlines())
                 self.assertEqual(f.state["routes"], {"prohibit": PROHIBIT})
                 self.assertEqual(f.state["iptables"]["nat"][NAT], [])
 
                 out = self.checked(f, "GW_ROUTES=on\ngw_routes_reconcile inactive\ncmd_status")
-                self.assertIn(status("down (fail-open)"), out.splitlines())
+                self.assertIn(status("proxy down"), out.splitlines())
                 self.assertEqual(f.state["routes"], {})
                 self.assertEqual(f.state["rules"], [POLICY])
 
@@ -496,7 +518,7 @@ sleep() { echo "$*" >> "$WORK/sleeps"; }
                 f = Fixture(self, shell)
                 body = "GW_ROUTES=on\ngw_routes_reconcile active"
                 out = self.checked(f, body + "\ncmd_status", IPV6="on")
-                self.assertIn("IPv6 policy: reject -> IPv4 fallback", out)
+                self.assertIn("IPv6: reject -> IPv4 fallback", out)
                 rules = f.state["ip6tables"]["filter"]
                 self.assertEqual(rules["OUTPUT"], [["-j", V6]])
                 self.assertCountEqual(rules[V6][:-1], [OWNER, LOOPBACK])
@@ -541,7 +563,7 @@ sleep() { echo "$*" >> "$WORK/sleeps"; }
                 self.assertIn("server=", f.conf.read_text())
                 self.checked(f, body, HEALTHY="off")
                 self.assertEqual(f.state["routes"], {})
-                self.assertNotIn("server=", f.conf.read_text())
+                self.assertIn("server=", f.conf.read_text())
                 self.checked(f, "GW_ROUTES_FAIL_CLOSED=on\n" + body, HEALTHY="off")
                 self.assertEqual(f.state["routes"], {"prohibit": PROHIBIT})
 
@@ -555,7 +577,7 @@ sleep() { echo "$*" >> "$WORK/sleeps"; }
                 before = f.state
                 conf = f.conf.read_text()
                 f.update(fail_restart=True)
-                result = f.run("cmd_set gw-domains replacement.example.com")
+                result = f.run("cmd_set gw-domain-add replacement.example.com")
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("could not apply gateway routes to dnsmasq", result.stderr)
                 self.assertEqual(f.settings.read_text(), previous)
@@ -564,7 +586,7 @@ sleep() { echo "$*" >> "$WORK/sleeps"; }
                     self.assertEqual(f.state[key], before[key], key)
                 self.assertFalse((f.work / ".transactions" / "active").exists())
 
-    def test_unhealthy_core_with_dnsmasq_restart_failure_withdraws_tunnel(self):
+    def test_unhealthy_core_withdraws_the_tunnel_without_restarting_dnsmasq(self):
         for shell in SHELLS:
             for fail_closed in ("off", "on"):
                 with self.subTest(shell=shell, fail_closed=fail_closed):
@@ -573,10 +595,11 @@ sleep() { echo "$*" >> "$WORK/sleeps"; }
                     self.checked(f, body)
                     self.assertIn("server=", f.conf.read_text())
                     self.assertIn("default", f.state["routes"])
+                    restarts = f.state["restarts"]
                     f.update(fail_restart=True)
                     result = f.run(f"GW_ROUTES_FAIL_CLOSED={fail_closed}\n" + body, HEALTHY="off")
-                    self.assertEqual(result.returncode, 1, result.stderr)
-                    self.assertIn("could not apply gateway routes to dnsmasq", f.error.read_text())
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(f.state["restarts"], restarts)   # the LAN's DNS is left alone
                     expected = {"prohibit": PROHIBIT} if fail_closed == "on" else {}
                     self.assertEqual(f.state["routes"], expected)
                     self.assertEqual(f.state["iptables"]["nat"][NAT], [])
@@ -592,13 +615,13 @@ sleep() { echo "$*" >> "$WORK/sleeps"; }
                 sets["pu_gw_v4"]["count"] = 2
                 sets["pu_gw_v6"]["count"] = 1
                 f.update(sets=sets)
-                result = f.run('_gw_output_rules() { [ "$GW_ROUTES_DOMAINS" != replacement.example.com ]; }\n'
-                               'cmd_set gw-domains replacement.example.com')
+                result = f.run('_gw_output_rules() { case "$GW_ROUTES_DOMAINS" in *replacement.example.com) return 1 ;; esac; }\n'
+                               'cmd_set gw-domain-add replacement.example.com')
                 self.assertEqual(result.returncode, 1)
                 self.assertIn("could not install gateway OUTPUT rules", result.stderr)
                 self.assertEqual(f.conf.read_text(), conf)
                 self.assertEqual(f.state["sets"], sets)
-                self.checked(f, "cmd_set gw-domains replacement.example.com")
+                self.checked(f, "cmd_set gw-domain-add replacement.example.com")
                 self.assertEqual([entry["count"] for entry in f.state["sets"].values()], [0, 0])
 
     def test_first_enable_failure_cleans_up_and_keeps_error(self):
@@ -667,6 +690,56 @@ sleep() { echo "$*" >> "$WORK/sleeps"; }
                 for key in ("iptables", "ip6tables", "rules", "routes", "sets"):
                     self.assertEqual(f.state[key], f.initial[key], key)
                 self.assertIsNone(f.state["restarts"][-1])
+
+    def test_defaults_cover_unifi_os_and_application_downloads(self):
+        defaults = re.search(r'GW_ROUTES_DOMAINS_DEFAULT="([^"]+)"', SOURCE).group(1).split(",")
+        self.assertEqual(sorted(defaults), sorted(DEFAULT_DOMAINS.split(",")))
+
+    def test_settings_load_without_starting_python(self):
+        # load_settings runs on every call, the 30 s guard and 20 s watchdog included.
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                f = Fixture(self, shell)
+                f.settings.write_text('GW_ROUTES_DOMAINS="a.example.com,b.example.com"\n')
+                out = self.checked(f, 'py() { echo python >&2; return 1; }\nload_settings\necho "$GW_ROUTES_DOMAINS"\n'
+                                      'INNER_DNS=2001:db8::1,1.1.1.1\n_gw_inner_dns')
+                self.assertEqual(out, "a.example.com,b.example.com\n1.1.1.1\n")
+
+    def test_only_the_dnsmasq_reading_the_drop_in_restarts(self):
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                f = Fixture(self, shell)
+                f.update(dnsmasq_service=False)
+                body = r'''
+ps() {
+    echo "200 S /usr/sbin/dnsmasq --conf-file=/run/other.conf"
+    echo "300 S /usr/sbin/dnsmasq --conf-dir=$WORK/dnsmasq,*.conf"
+}
+_gw_dnsmasq_pids
+GW_DNSMASQ_DIR=/elsewhere
+_gw_dnsmasq_pids
+'''
+                self.assertEqual(self.checked(f, 'GW_DNSMASQ_DIR="$WORK/dnsmasq"\n' + body),
+                                 "300\n200 300\n")
+
+    def test_an_interrupted_change_never_blocks_later_commands(self):
+        # A recovery that failed over these routes would stop every command,
+        # turning the routes off included.
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                f = Fixture(self, shell)
+                f.settings.write_text('GW_ROUTES="on"\n')
+                body = r'''
+txn_begin gateway-routes
+GW_ROUTES=off; save_settings
+TXN_DIR=""
+gw_routes_reconcile() { echo "reconcile $GW_ROUTES"; return 1; }
+recover_transaction
+echo recovered
+'''
+                out = self.checked(f, body)
+                self.assertEqual(out.splitlines()[-2:], ["reconcile on", "recovered"])
+                self.assertFalse((f.work / ".transactions" / "active").exists())
 
 
 if __name__ == "__main__":
