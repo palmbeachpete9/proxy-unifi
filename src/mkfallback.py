@@ -256,7 +256,12 @@ def run_once(pool, state, active, cfg, probe, apply, now):
         return log
     state["note"] = ""
     higher = [i for i in usable if i < apos]
-    if not cfg["ret"] or not higher:
+    if not cfg["ret"]:
+        # Nothing above is checked now: an older streak must not count later.
+        for j in higher:
+            state["nodes"].get(_key(pool[j]), {}).update(oks=0)
+        return log
+    if not higher:
         return log
     # ponytail: one return check per run, in turn, bounds the cost to one test core per run.
     i = higher[state["rot"] % len(higher)]
@@ -264,10 +269,9 @@ def run_once(pool, state, active, cfg, probe, apply, now):
     ok, ms, err = probe(i, "core")
     _record(state, pool[i], ok, ms, err, now)
     streak = {j: state["nodes"].get(_key(pool[j]), {}).get("oks", 0) for j in higher}
-    ready = [j for j in higher if streak[j] >= cfg["up"]]
-    if not ready:
+    target = i                         # only the entry this run checked
+    if streak[target] < cfg["up"]:
         return log
-    target = ready[0]
     if any(streak[j] >= 1 for j in higher if j < target):
         return log                     # a higher entry is recovering too: wait for it
     reason = "#%d back online" % (target + 1)
@@ -442,6 +446,12 @@ def cmd_status(args):
     sys.stdout.write(text + "\n")
 
 
+def _at_least_1(value):
+    if int(value) < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return int(value)
+
+
 def main():
     ap = argparse.ArgumentParser(description="proxy-unifi fallback pool")
     sub = ap.add_subparsers(dest="cmd")
@@ -479,16 +489,16 @@ def main():
     r = sub.add_parser("run", parents=[pool])
     for name in ("--state", "--last", "--selected", "--cli"):
         r.add_argument(name, required=True)
-    r.add_argument("--down", type=int, required=True)
-    r.add_argument("--up", type=int, required=True)
+    r.add_argument("--down", type=_at_least_1, required=True)
+    r.add_argument("--up", type=_at_least_1, required=True)
     r.add_argument("--return", dest="ret", choices=("on", "off"), required=True)
-    r.add_argument("--timeout", type=int, required=True)
+    r.add_argument("--timeout", type=_at_least_1, required=True)
     r.set_defaults(fn=cmd_run)
 
     t = sub.add_parser("test", parents=[pool])
     for name in ("--state", "--subs-dir", "--cli"):
         t.add_argument(name, required=True)
-    t.add_argument("--timeout", type=int, required=True)
+    t.add_argument("--timeout", type=_at_least_1, required=True)
     t.set_defaults(fn=cmd_test)
 
     for name, fn in (("show", cmd_show), ("status", cmd_status)):

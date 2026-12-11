@@ -134,6 +134,18 @@ static_tests() {
         bad "route diagnostic counts only a real 200 download"
         printf '%s\n' "$_route_diag_test"
     fi
+    if _provider_guard_test="$(python3 "$ROOT/tests/test_provider_guards.py" 2>&1)"; then
+        ok "provider profiles and links stay away from local services and files"
+    else
+        bad "provider profiles and links stay away from local services and files"
+        printf '%s\n' "$_provider_guard_test"
+    fi
+    if _shell_guard_test="$(python3 "$ROOT/tests/test_shell_guards.py" 2>&1)"; then
+        ok "lock, installer, units, diagnostic and rebuild guards hold"
+    else
+        bad "lock, installer, units, diagnostic and rebuild guards hold"
+        printf '%s\n' "$_shell_guard_test"
+    fi
     # ShellCheck is the slowest static check; run it alongside the others and
     # report it at the end of this tier.
     _sc_log=""
@@ -801,6 +813,7 @@ SH
     {
         echo 'py() { python3 "$@"; }'
         echo 'INGRESS_HOST_IP=169.254.77.1; INGRESS_PORT=41820'
+        echo "BIN_DIR='$SRC'"
         fn_src ingress_overlay_for
     } > "$_kd/overlay.sh"
     if python3 - "$_kd" <<'PY'
@@ -824,10 +837,15 @@ inbound, = result["inbounds"]
 assert (inbound["tag"], inbound["protocol"], inbound["port"]) == ("in", "dokodemo-door", 41820)
 assert inbound["sniffing"] == wg["sniffing"]
 direct, alias = result["outbounds"]
+# Like Xray's own default for WireGuard traffic, the block follows the config's
+# own rules (provider profiles arrive already cleaned, with the block first).
 assert direct["tag"] == "direct" and direct["settings"]["finalRules"][0] == allow
 assert direct["settings"]["finalRules"][1]["action"] == "block"
 assert {"10.0.0.0/8", "127.0.0.0/8", "192.168.0.0/16"} <= set(direct["settings"]["finalRules"][1]["ip"])
 assert alias["tag"] == "alias" and alias["settings"]["finalRules"][0]["action"] == "block"
+# A provider pool's direct outbounds already end with the block: not added twice.
+again = overlay({"inbounds": [wg], "outbounds": [direct]})["outbounds"][0]
+assert again["settings"]["finalRules"] == direct["settings"]["finalRules"], again
 # Nothing to guard: no outbounds in the overlay.
 assert "outbounds" not in overlay({"inbounds": [wg], "outbounds": [{"tag": "p", "protocol": "vless"}]})
 # A lone untagged direct outbound is replaced in place; beside another
@@ -1715,6 +1733,50 @@ with tempfile.TemporaryDirectory() as tmp:
     assert fb.load_state(bad)["nodes"] == {}
 PY
 
+    # Going back to a higher entry takes good checks made now: never one this
+    # run did not check, nor a streak from while return was off (fallback off
+    # clears the counters in the CLI). Thresholds below 1 would switch on every run.
+    py_case "mkfallback: return needs fresh checks" "$SRC" <<'PY'
+import contextlib, io, os, subprocess, sys
+sys.path.insert(0, sys.argv[1])
+import mkfallback as fb
+def entry(i):
+    return {"sub": "1", "meta": {"id": ("%x" % i) * 64, "label": "n%d" % i, "kind": "link",
+                                 "scheme": "vless", "server": "s"}, "missing": False}
+pool = [entry(i) for i in (1, 2, 3)]
+key = lambda i: "1:" + ("%x" % (i + 1)) * 64
+on3 = ("1", pool[2]["meta"]["id"])
+up = [True, False, True]
+probe = lambda i, kind: (True, 50, "") if up[i] else (False, 0, "timeout")
+cfg = {"down": 3, "up": 2, "ret": True}
+# #1's streak is old; this run checks #2 (down): no switch to the unchecked #1
+state, applied = fb.load_state("/nonexistent"), []
+state["nodes"][key(0)] = {"fails": 0, "oks": 5, "at": 1000, "ms": 9, "err": ""}
+state["rot"] = 1
+fb.run_once(pool, state, on3, cfg, probe, lambda i, r: (applied.append(i), (True, ""))[1], 1060)
+assert applied == [], applied
+# with return off nothing above is checked: a streak from before does not count later
+state, applied = fb.load_state("/nonexistent"), []
+state["nodes"][key(0)] = {"fails": 0, "oks": 1, "at": 1000, "ms": 9, "err": ""}
+fb.run_once(pool, state, on3, dict(cfg, ret=False), probe, lambda i, r: (applied.append(i), (True, ""))[1], 1060)
+fb.run_once(pool, state, on3, cfg, probe, lambda i, r: (applied.append(i), (True, ""))[1], 1120)
+assert applied == [] and state["nodes"][key(0)]["oks"] == 1, (applied, state)
+# consecutive checks (one return check per run in turn, #1 then #2) still add up
+state, applied = fb.load_state("/nonexistent"), []
+for n in range(3):
+    fb.run_once(pool, state, on3, cfg, probe, lambda i, r: (applied.append(i), (True, ""))[1], 1000 + 60 * n)
+assert applied == [0], (applied, state)
+for bad in (["--down", "0"], ["--up", "0"], ["--timeout", "0"], ["--down", "-1"]):
+    args = dict(zip(["--down", "--up", "--timeout"], ["3", "2", "5"]))
+    args.update(dict([bad]))
+    run = subprocess.run([sys.executable, os.path.join(sys.argv[1], "mkfallback.py"), "run",
+                          "--pool", "/nonexistent", "--state", "/nonexistent", "--last", "/nonexistent",
+                          "--selected", "/nonexistent", "--cli", "/bin/false", "--return", "on"]
+                         + [x for kv in args.items() for x in kv],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+    assert run.returncode == 2 and "at least 1" in run.stderr, (bad, run.returncode, run.stderr)
+PY
+
     # A switch the CLI refuses as stale (the user acted during the run) ends the
     # run: no other candidate is tried and no switch is recorded.
     py_case "mkfallback: a stale switch ends the run" "$SRC" <<'PY'
@@ -2329,7 +2391,9 @@ sc = mkjson.sanitize_provider(evil)
 assert "inbounds" not in sc, "provider inbounds must be stripped"
 for k in ("api", "stats", "metrics", "policy", "reverse"):
     assert k not in sc, "%s must be stripped" % k
-assert sc["outbounds"] == evil["outbounds"] and sc["routing"] == evil["routing"]  # resolution intact
+# resolution intact; direct outbounds only gain the block of private targets
+assert sc["outbounds"] == [mkjson.block_private_targets(o) if mkjson.is_xray_direct(o) else o
+                           for o in evil["outbounds"]] and sc["routing"] == evil["routing"]
 # source/user routing must be rejected
 bad = json.loads(json.dumps(prof))
 bad["routing"]["rules"].append({"type": "field", "source": ["10.0.0.0/8"], "outboundTag": "direct"})
@@ -2772,7 +2836,7 @@ EOF
          --out-provider "$_d/pool/01-provider.json" --out-overlay "$_d/pool/99-overlay.json" \
          --port 51821 --secret-key-file "$_d/sk" --peer-pubkey-file "$_d/pk" >/dev/null 2>&1 \
        && "$XR" run -test -confdir "$_d/pool" >/dev/null 2>&1 \
-       && ! grep -q '0\.0\.0\.0' "$_d/pool/01-provider.json" \
+       && ! grep -q '"listen": *"0\.0\.0\.0"' "$_d/pool/01-provider.json" \
        && python3 -c 'import json, sys
 tags = [r.get("inboundTag") for r in json.load(open(sys.argv[1]))["routing"]["rules"]]
 assert tags == [["socks", "http"], None], tags' "$_d/pool/01-provider.json"
@@ -2782,6 +2846,7 @@ assert tags == [["socks", "http"], None], tags' "$_d/pool/01-provider.json"
     {
         echo 'py() { python3 "$@"; }'
         echo 'INGRESS_HOST_IP=169.254.77.1; INGRESS_PORT=41820'
+        echo "BIN_DIR='$SRC'"
         fn_src ingress_overlay_for
     } > "$_d/overlay.sh"
     echo '{}' > "$_d/empty.json"
@@ -2874,6 +2939,8 @@ EOF
         | python3 -c 'import json, sys
 c = json.load(sys.stdin)
 c["burstObservatory"]["pingConfig"]["destination"] = sys.argv[1]
+for o in c["outbounds"]:   # the stand-in web server is on 127.0.0.1
+    o.get("settings", {}).pop("finalRules", None)
 print(json.dumps(c))' "http://127.0.0.1:$_wp/slow" > "$_d/race-core.json"
     "$XR" run -config "$_d/race-core.json" >/dev/null 2>&1 &
     _rx=$!; _i=0
@@ -2986,10 +3053,22 @@ ping_proxy get' sh "$_pd/lib.sh" "$_lo" "$(cat "$_pd/core.port" 2>/dev/null)" "$
     # test core built for that node.
     printf '%s' '{"inbounds":[{"tag":"socks","protocol":"socks","listen":"127.0.0.1","port":10808}],"outbounds":[{"protocol":"freedom","tag":"proxy"}]}' \
         > "$_pd/node.json"
-    # shellcheck disable=SC2016 # $1-$2 expand inside the child shell.
-    _node="$(sh -c '. "$1"; _probe_start 30 256 xraypool "$2" || exit 1
+    # The stand-in web server is on 127.0.0.1, which a pool node's direct
+    # outbound refuses: this test core drops that block.
+    cat > "$_pd/mkjson-open.py" <<PY
+import json, subprocess, sys
+run = subprocess.run([sys.executable, "$SRC/mkjson.py"] + sys.argv[1:], stdout=subprocess.PIPE)
+if run.returncode:
+    sys.exit(run.returncode)
+config = json.loads(run.stdout)
+for outbound in config["outbounds"]:
+    outbound.get("settings", {}).pop("finalRules", None)
+print(json.dumps(config))
+PY
+    # shellcheck disable=SC2016 # $1-$3 expand inside the child shell.
+    _node="$(sh -c '. "$1"; MKJSON="$3"; _probe_start 30 256 xraypool "$2" || exit 1
 _http_probe -X GET --proxy "${_proxy_scheme}://127.0.0.1:${_port}" "$PING_URL"; _ping_cleanup
-echo "$_rc $_code"' sh "$_pd/lib.sh" "$_pd/node.json" 2>&1)"
+echo "$_rc $_code"' sh "$_pd/lib.sh" "$_pd/node.json" "$_pd/mkjson-open.py" 2>&1)"
     unset PING_URL
     kill "$_web" "$_core" 2>/dev/null; wait "$_web" "$_core" 2>/dev/null
     if ! have ss; then printf '  skip proxy ping (ss not installed)\n'

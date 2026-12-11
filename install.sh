@@ -64,7 +64,8 @@ snapshot_service_state() {
 restore_service_state() {
     [ -f "$SERVICE_STATE_MARKER" ] || return 0
     [ -f "$SERVICE_STATE_BACKUP/snapshotted" ] || return 0
-    systemctl daemon-reload >/dev/null 2>&1 || return 1
+    # Put every previous unit file back first: systemd must load those, not
+    # the ones of the version being rolled back.
     for _unit in $UNITS; do
         if [ ! -f "$SERVICE_STATE_BACKUP/$_unit.present" ]; then
             systemctl disable --now "$_unit" >/dev/null 2>&1 || true
@@ -72,6 +73,10 @@ restore_service_state() {
             continue
         fi
         cp -p "$SERVICE_STATE_BACKUP/$_unit" "/etc/systemd/system/$_unit" || return 1
+    done
+    systemctl daemon-reload >/dev/null 2>&1 || return 1
+    for _unit in $UNITS; do
+        [ -f "$SERVICE_STATE_BACKUP/$_unit.present" ] || continue
         if [ -f "$SERVICE_STATE_BACKUP/$_unit.enabled" ]; then systemctl enable "$_unit" >/dev/null 2>&1 || return 1
         else systemctl disable "$_unit" >/dev/null 2>&1 || true; fi
         if [ -f "$SERVICE_STATE_BACKUP/$_unit.active" ]; then systemctl start "$_unit" >/dev/null 2>&1 || return 1
@@ -158,34 +163,53 @@ bounded_curl() {
     [ "$_size" -le "$_max" ] || { rm -f "$_dest"; return 1; }
 }
 
+# The CLI's lock, read the same way: an owner is its process id plus its
+# start time, so an id reused after a reboot does not keep the lock.
+PROC_DIR=/proc
+install_proc_start() {   # <pid>
+    [ -r "$PROC_DIR/$1/stat" ] || return 1
+    awk '{ sub(/^.*\) /, ""); print $20; exit }' "$PROC_DIR/$1/stat" 2>/dev/null
+}
+
+install_lock_owner_alive() {   # <lock dir>: 0 alive, 1 gone, 2 not initialized
+    _la_pid="$(cat "$1/pid" 2>/dev/null || true)"
+    case "$_la_pid" in ""|*[!0-9]*) return 2 ;; esac
+    kill -0 "$_la_pid" 2>/dev/null || return 1
+    _la_want="$(cat "$1/start" 2>/dev/null || true)"
+    [ -n "$_la_want" ] || return 0
+    _la_have="$(install_proc_start "$_la_pid")" || return 0
+    [ "$_la_have" = "$_la_want" ]
+}
+
 acquire_install_lock() {
     mkdir -p "$ROOT" || return 1
     _tries=0
     _uninitialized=0
     while ! mkdir "$LOCK_DIR" 2>/dev/null; do
         _owner="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
-        case "$_owner" in ""|*[!0-9]*) _owner="" ;; esac
-        if [ -z "$_owner" ]; then
+        install_lock_owner_alive "$LOCK_DIR" && _la=0 || _la=$?
+        if [ "$_la" = 2 ]; then
             _uninitialized=$((_uninitialized + 1))
             if [ "$_uninitialized" -lt 10 ]; then
                 sleep 0.2 2>/dev/null || sleep 1
                 continue
             fi
-            rm -rf "$LOCK_DIR" 2>/dev/null || true
-            _uninitialized=0
-            continue
         fi
         _uninitialized=0
-        if ! kill -0 "$_owner" 2>/dev/null; then
-            rm -rf "$LOCK_DIR" 2>/dev/null || true
+        if [ "$_la" != 0 ]; then
+            [ "$(cat "$LOCK_DIR/pid" 2>/dev/null || true)" != "$_owner" ] \
+                || rm -rf "$LOCK_DIR" 2>/dev/null || true
             continue
         fi
         _tries=$((_tries + 1))
         [ "$_tries" -lt 150 ] || { echo "another proxy-unifi operation is still running" >&2; return 1; }
         sleep 0.2 2>/dev/null || sleep 1
     done
-    printf '%s\n' "$$" > "$LOCK_DIR/pid" \
-        || { rm -rf "$LOCK_DIR" 2>/dev/null || true; return 1; }
+    _start="$(install_proc_start "$$")" || _start=""
+    if ! { [ -z "$_start" ] || printf '%s\n' "$_start" > "$LOCK_DIR/start"; } \
+        || ! printf '%s\n' "$$" > "$LOCK_DIR/pid"; then
+        rm -rf "$LOCK_DIR" 2>/dev/null || true; return 1
+    fi
 }
 
 preflight() {
@@ -222,11 +246,40 @@ PY
 )"
         [ -n "$_sha" ] || { echo "could not resolve immutable project commit" >&2; return 1; }
     fi
-    if [ -n "${_sha:-}" ]; then
-        printf '%s\n' "https://raw.githubusercontent.com/${PROJECT_REPO}/${_sha}" > "$WORKDIR/repo-raw"
-        printf '%s\n' "https://cdn.jsdelivr.net/gh/${PROJECT_REPO}@${_sha}" > "$WORKDIR/repo-cdn"
-        printf '%s\n' "$_sha" > "$WORKDIR/repo-sha"
-    fi
+    if [ -n "${_sha:-}" ]; then pin_sources "$_sha"; fi
+}
+
+# Download every project file from <commit>. GitHub's record of that commit
+# lists each file's git hash: with it, a copy from the jsDelivr mirror (for
+# networks that cannot reach GitHub's file host) is used only when it matches,
+# and a GitHub copy is checked the same way. Without it, files come from
+# GitHub only.
+pin_sources() {   # <commit>
+    printf '%s\n' "https://raw.githubusercontent.com/${PROJECT_REPO}/$1" > "$WORKDIR/repo-raw"
+    printf '%s\n' "$1" > "$WORKDIR/repo-sha"
+    bounded_curl "https://api.github.com/repos/${PROJECT_REPO}/git/trees/$1?recursive=1" \
+        "$WORKDIR/repo-tree.json" 8388608 || return 0
+    "$PYTHON" - "$WORKDIR/repo-tree.json" "$1" > "$WORKDIR/repo-blobs" <<'PY' || { rm -f "$WORKDIR/repo-blobs"; return 0; }
+import json, re, sys
+tree = json.load(open(sys.argv[1], encoding="utf-8"))
+if tree.get("sha") != sys.argv[2] or tree.get("truncated"):
+    raise SystemExit(1)
+for entry in tree["tree"]:
+    if entry.get("type") == "blob" and re.fullmatch(r"[0-9a-f]{40}", entry.get("sha", "")):
+        print(entry["sha"], entry["path"])
+PY
+    printf '%s\n' "https://cdn.jsdelivr.net/gh/${PROJECT_REPO}@$1" > "$WORKDIR/repo-cdn"
+}
+
+# 0 when <file> is what the pinned commit holds at <path> (or nothing is pinned).
+verify_blob() {   # <path> <file>
+    [ -f "$WORKDIR/repo-blobs" ] || return 0
+    "$PYTHON" - "$WORKDIR/repo-blobs" "$1" "$2" <<'PY'
+import hashlib, sys
+want = dict(line.rstrip("\n").split(" ", 1)[::-1] for line in open(sys.argv[1], encoding="utf-8"))
+data = open(sys.argv[3], "rb").read()
+raise SystemExit(want.get(sys.argv[2]) != hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest())
+PY
 }
 
 # Resolve where we copy source files from: the clone this install.sh was run
@@ -299,8 +352,9 @@ PY
 
 fetch_remote() {
     _base="$1"; _src="$2"; _dst="$3"; _mode="${4:-0755}"
-    bounded_curl "$_base/src/$_src?cb=$CACHEBUST" "$_dst" 2097152 \
-        && chmod "$_mode" "$_dst"
+    bounded_curl "$_base/src/$_src?cb=$CACHEBUST" "$_dst" 2097152 || return 1
+    verify_blob "src/$_src" "$_dst" || { rm -f "$_dst"; echo "src/$_src does not match the pinned commit" >&2; return 1; }
+    chmod "$_mode" "$_dst"
 }
 
 fetch() {

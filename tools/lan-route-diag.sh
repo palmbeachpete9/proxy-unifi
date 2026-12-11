@@ -10,9 +10,11 @@ say() { printf '\n== %s\n' "$*"; }
 
 say "system"
 uname -r
-proxy status 2>&1 | grep -E '^(ingress|lan route):'
-TABLE="$(proxy status 2>/dev/null | sed -n 's/^lan route: on via table \([^ ]*\).*/\1/p')"
-[ -n "$TABLE" ] || { echo "LAN route is not active; run: proxy set lan-route on"; exit 1; }
+# The UniFi client's table that sends LAN traffic into the pair.
+TABLE="$(ip route show table all 2>/dev/null | awk '
+    $1 == "default" && / dev pu-lr0 / { for (i = 1; i < NF; i++) if ($i == "table") { print $(i + 1); exit } }')"
+[ -n "$TABLE" ] || { echo "LAN route is not active: turn it on in 'proxy' (9. Change WireGuard settings, 5. LAN route)"; exit 1; }
+echo "lan route: on via table $TABLE"
 ip route show table "$TABLE"
 
 say "offloads (pair, then LAN)"

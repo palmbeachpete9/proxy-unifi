@@ -378,6 +378,28 @@ ensure_run_dir() {
     chmod 700 "$RUN_DIR"
 }
 
+# A process's start time (clock ticks since boot, field 22 of its stat; the
+# name before it may hold spaces). With the id it names one process: an id
+# reused after a reboot or within one boot starts at another time.
+PROC_DIR=/proc
+proc_start() {   # <pid>
+    [ -r "$PROC_DIR/$1/stat" ] || return 1
+    awk '{ sub(/^.*\) /, ""); print $20; exit }' "$PROC_DIR/$1/stat" 2>/dev/null
+}
+
+# 0: the lock's owner still runs; 1: it is gone (or its id now names another
+# process); 2: the lock is not initialized yet. The start time sits in its own
+# file so versions that read only "pid" keep reading it.
+lock_owner_alive() {   # <lock dir>
+    _la_pid="$(cat "$1/pid" 2>/dev/null || true)"
+    case "$_la_pid" in ""|*[!0-9]*) return 2 ;; esac
+    kill -0 "$_la_pid" 2>/dev/null || return 1
+    _la_want="$(cat "$1/start" 2>/dev/null || true)"
+    [ -n "$_la_want" ] || return 0
+    _la_have="$(proc_start "$_la_pid")" || return 0
+    [ "$_la_have" = "$_la_want" ]
+}
+
 acquire_lock() {
     [ "$LOCK_HELD" = 1 ] && return 0
     # POSIX shells keep $$ unchanged in (...) subshells, so a menu action reads
@@ -391,8 +413,8 @@ acquire_lock() {
     _uninitialized=0
     while ! mkdir "$LOCK_DIR" 2>/dev/null; do
         _owner="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
-        case "$_owner" in ""|*[!0-9]*) _owner="" ;; esac
-        if [ -z "$_owner" ]; then
+        lock_owner_alive "$LOCK_DIR" && _la=0 || _la=$?
+        if [ "$_la" = 2 ]; then
             # Another process may be between mkdir and writing pid. Give it a
             # short initialization window before treating an empty lock as stale.
             _uninitialized=$((_uninitialized + 1))
@@ -400,21 +422,25 @@ acquire_lock() {
                 sleep 0.2 2>/dev/null || sleep 1
                 continue
             fi
-            rm -rf "$LOCK_DIR" 2>/dev/null || true
-            _uninitialized=0
-            continue
         fi
         _uninitialized=0
-        if ! kill -0 "$_owner" 2>/dev/null; then
-            rm -rf "$LOCK_DIR" 2>/dev/null || true
+        if [ "$_la" != 0 ]; then
+            # Remove only the stale lock judged above, not one another waiter
+            # took meanwhile. ponytail: the check and the removal are two steps;
+            # flock would close the gap, but versions before this one would not see it.
+            [ "$(cat "$LOCK_DIR/pid" 2>/dev/null || true)" != "$_owner" ] \
+                || rm -rf "$LOCK_DIR" 2>/dev/null || true
             continue
         fi
         _tries=$((_tries + 1))
         [ "$_tries" -lt 150 ] || fatal "another proxy-unifi operation is still running (pid $_owner)"
         sleep 0.2 2>/dev/null || sleep 1
     done
-    printf '%s\n' "$LOCK_OWNER" > "$LOCK_DIR/pid" \
-        || { rm -rf "$LOCK_DIR" 2>/dev/null || true; fatal "could not initialize operation lock"; }
+    _start="$(proc_start "$LOCK_OWNER")" || _start=""
+    if ! { [ -z "$_start" ] || printf '%s\n' "$_start" > "$LOCK_DIR/start"; } \
+        || ! printf '%s\n' "$LOCK_OWNER" > "$LOCK_DIR/pid"; then
+        rm -rf "$LOCK_DIR" 2>/dev/null || true; fatal "could not initialize operation lock"
+    fi
     LOCK_HELD=1
 }
 
@@ -996,11 +1022,24 @@ _install_core() {   # <label> <live binary> <archive URL> <sha256> <version text
     return 1
 }
 
+# The pinned sing-box archives' SHA-256, like Xray's: a replaced release
+# asset gets a new GitHub digest, not a new one here. Raising SINGBOX_TAG
+# needs these too (an unknown tag installs nothing).
+singbox_sha256() {   # <sb_arch>
+    [ "$SINGBOX_TAG" = v1.13.21 ] || return 1
+    case "$1" in
+        amd64) echo "24f9ef8e7234e13e71e74c3598a4164c5fe07b7b67ccc6e96cf68b54789f72cd" ;;
+        arm64) echo "3e30b876c9a93c19e503e2a2d6249cf05e6a26766553d4b61e1daf48223f304f" ;;
+        armv7) echo "a3edb2a40eeba461fa9c6e9e0fc97217e355154132a588abf89fc4f3f4d0240f" ;;
+        *) return 1 ;;
+    esac
+}
+
 cmd_install_singbox() {
     _sa="$(sb_arch)"; _asset="sing-box-${SINGBOX_TAG#v}-linux-${_sa}.tar.gz"
     info "downloading sing-box ${SINGBOX_TAG} (${_sa}) ..."
-    _want="$(github_asset_digest SagerNet/sing-box "$SINGBOX_TAG" "$_asset" 2>/dev/null)" \
-        || { err "could not obtain sing-box's GitHub asset digest"; return 1; }
+    _want="$(singbox_sha256 "$_sa")" \
+        || { err "no pinned sing-box ${SINGBOX_TAG} digest for $_sa"; return 1; }
     _install_core sing-box "$SBIN" "$SINGBOX_RELEASES/download/$SINGBOX_TAG/$_asset" "$_want" \
         "version ${SINGBOX_TAG#v}" singbox
 }
@@ -1187,11 +1226,11 @@ _fw_jump_first() { _input_first "$1" "$FW_CHAIN" "$INGRESS_IN_CHAIN"; }
 # or jump before removing an old one, so protection never lapses. A jump moved
 # to the front leaves its old copy in place: deleting it by position could hit
 # a rule UniFi inserted meanwhile, and a duplicate jump is harmless.
-_fw_lock_one() {
+_fw_lock_one() {   # <iptables> <port> [keep: leave other ports' rules]
     _ipt="$1"; _p="$2"
     "$_ipt" -N "$FW_CHAIN" 2>/dev/null || true
     _fw_rule "$_ipt" -C "$_p" || _fw_rule "$_ipt" -A "$_p" || return 1
-    "$_ipt" -S "$FW_CHAIN" 2>/dev/null | grep "^-A $FW_CHAIN " | grep -v -- "--dport $_p " \
+    [ "${3:-}" = keep ] || "$_ipt" -S "$FW_CHAIN" 2>/dev/null | grep "^-A $FW_CHAIN " | grep -v -- "--dport $_p " \
         | sed 's/^-A /-D /' | while read -r _rule; do
             # shellcheck disable=SC2086 # iptables prints a rule as separate words
             "$_ipt" $_rule 2>/dev/null || true
@@ -1209,13 +1248,13 @@ _fw_unlock_one() {
     "$_ipt" -X "$FW_CHAIN" 2>/dev/null || true
 }
 
-fw_lock() {
+fw_lock() {   # [keep]
     load_settings
     have iptables || { err "iptables is required to protect sing-box's listener"; return 1; }
-    _fw_lock_one iptables "$WG_PORT" || { err "could not install/verify IPv4 firewall guard"; return 1; }
+    _fw_lock_one iptables "$WG_PORT" "${1:-}" || { err "could not install/verify IPv4 firewall guard"; return 1; }
     # Fail closed (the core does not start), but keep the IPv4 guard in place.
     if _ipv6_enabled; then
-        if ! have ip6tables || ! _fw_lock_one ip6tables "$WG_PORT"; then
+        if ! have ip6tables || ! _fw_lock_one ip6tables "$WG_PORT" "${1:-}"; then
             err "could not install/verify IPv6 firewall guard"
             return 1
         fi
@@ -1402,6 +1441,8 @@ ConditionPathExistsGlob=$SUB_DIR/*/url.txt
 [Service]
 Type=oneshot
 ExecStart=$BIN_DIR/proxy-unifi sub-refresh-auto
+# A hung run would stop the timer for good: oneshot units wait forever by default.
+TimeoutStartSec=30min
 Nice=10
 IOSchedulingClass=best-effort
 IOSchedulingPriority=7
@@ -1435,12 +1476,23 @@ disable_refresh_timer() {
 
 disable_guard_timer() {
     systemctl disable --now "$GUARD_SERVICE_NAME.timer" >/dev/null 2>&1 || true
+    # Waits for a run under way: it could put the guard back after fw_unlock.
+    systemctl stop "$GUARD_SERVICE_NAME.service" >/dev/null 2>&1 || true
     rm -f "$GUARD_SERVICE_FILE" "$GUARD_TIMER_FILE"
     systemctl daemon-reload >/dev/null 2>&1 || true
 }
 
 _unit_state() {
     systemctl show -p ActiveState "$SERVICE_NAME" 2>/dev/null | sed -n 's/^ActiveState=//p'
+}
+
+# The guard timer's run while another operation holds the lock: put back a
+# guard UniFi dropped (a firewall reload), and change nothing else. It only
+# adds: the operation may be moving the port or switching the core.
+fw_guard_repair() {
+    [ "$(_unit_state)" = active ] || return 0
+    ingress_active || [ "$(current_engine)" = singbox ] || [ "$(current_engine)" = awg ] || return 0
+    fw_lock keep
 }
 
 fw_reconcile() {
@@ -1565,13 +1617,10 @@ ingress_retry() { rm -f "$INGRESS_FAILS"; }
 # which Xray also checks first); otherwise tunnel clients could reach the
 # gateway's own services and other networks through direct routes.
 ingress_overlay_for() {
-    py - "$INGRESS_HOST_IP" "$INGRESS_PORT" "$@" <<'PYEOF'
-import copy, json, sys
-# Xray's own list (common/geodata: GetPrivateIPMatcher).
-PRIVATE = ["0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
-           "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24",
-           "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24",
-           "224.0.0.0/3", "::/127", "fc00::/7", "fe80::/10", "ff00::/8"]
+    py - "$BIN_DIR" "$INGRESS_HOST_IP" "$INGRESS_PORT" "$@" <<'PYEOF'
+import json, sys
+sys.path.insert(0, sys.argv.pop(1))
+from proxylib import block_private_targets, is_xray_direct
 
 def merge(current, extra, prepend):
     # Xray's multi-config merge: replace the first entry with the same tag,
@@ -1606,17 +1655,14 @@ if "sniffing" in wireguard[0]:
 overlay = {"inbounds": [inbound]}
 untagged = [o for o in outbounds if not o.get("tag")]
 for outbound in outbounds:
-    if str(outbound.get("protocol", "")).lower() not in ("freedom", "direct"):
+    if not is_xray_direct(outbound):
         continue
     if not outbound.get("tag") and len(untagged) != 1:
         sys.exit("an untagged direct outbound sits among other untagged outbounds")
-    guarded = copy.deepcopy(outbound)
-    settings = guarded.setdefault("settings", {})
-    rules = settings.get("finalRules") if isinstance(settings, dict) else None
-    if not isinstance(settings, dict) or not isinstance(rules or [], list):
-        sys.exit("unexpected direct outbound settings")
-    settings["finalRules"] = (rules or []) + [{"action": "block", "ip": PRIVATE}]
-    overlay.setdefault("outbounds", []).append(guarded)
+    try:
+        overlay.setdefault("outbounds", []).append(block_private_targets(outbound, first=False))
+    except ValueError as error:
+        sys.exit(str(error))
 json.dump(overlay, sys.stdout, indent=2)
 print()
 PYEOF
@@ -1843,6 +1889,18 @@ _ingress_rt_route() {
         table "$_rr_tbl" metric "$INGRESS_RT_METRIC"
 }
 
+# How many rules for <link> lead FORWARD, before any rule of another: UniFi
+# may put its own first when it reloads its firewall, and -C finds a rule
+# anywhere in the chain.
+_forward_lead() {   # <link>
+    iptables -S FORWARD 2>/dev/null | awk -v a="-i $INGRESS_VETH " -v b="-i $INGRESS_LR " -v want="-i $1 " '
+        !/^-A FORWARD / { next }
+        { line = $0 " " }
+        !index(line, a) && !index(line, b) { exit }
+        index(line, want) { n++ }
+        END { print n + 0 }'
+}
+
 _ingress_rt_ok() {
     [ "$LAN_ROUTE" = on ] && [ -z "$(_ingress_rt_blocker)" ] || return 0
     iptables -C "$INGRESS_IN_CHAIN" -i "$INGRESS_LR" -m conntrack --ctstate ESTABLISHED,RELATED \
@@ -1852,7 +1910,8 @@ _ingress_rt_ok() {
         && iptables -C FORWARD -i "$INGRESS_LR" -m conntrack ! --ctstate ESTABLISHED,RELATED \
             -j DROP 2>/dev/null \
         && iptables -t mangle -C POSTROUTING -o "$INGRESS_LR" -p tcp \
-            --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null
+            --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null \
+        && [ "$(_forward_lead "$INGRESS_LR")" -ge 2 ]
 }
 
 # Root-namespace rules of the mode; they name pu-lr0 before it exists.
@@ -1948,6 +2007,7 @@ _ingress_rules_ok() {
         && _ingress_chain_each -C \
         && _input_first iptables "$INGRESS_IN_CHAIN" "$FW_CHAIN" \
         && iptables -C FORWARD -i "$INGRESS_VETH" -j DROP 2>/dev/null \
+        && [ "$(_forward_lead "$INGRESS_VETH")" -ge 1 ] \
         && ip rule show 2>/dev/null | grep -q "^$INGRESS_PREF:.* iif $INGRESS_VETH .*lookup $INGRESS_TABLE" \
         && ip route show table "$INGRESS_TABLE" 2>/dev/null | grep -q '^local default dev lo' \
         && _ingress_rt_ok
@@ -1964,7 +2024,9 @@ _ingress_rules_add() {
             -j "$INGRESS_TP_CHAIN" || return 1
     _input_first iptables "$INGRESS_IN_CHAIN" "$FW_CHAIN" \
         || _ingress_step iptables -I INPUT 1 -j "$INGRESS_IN_CHAIN" || return 1
-    iptables -C FORWARD -i "$INGRESS_VETH" -j DROP 2>/dev/null \
+    # A copy behind another rule stays (deleting it by position could hit a
+    # rule UniFi inserted meanwhile); _ingress_rules_del removes every copy.
+    [ "$(_forward_lead "$INGRESS_VETH")" -ge 1 ] \
         || _ingress_step iptables -I FORWARD 1 -i "$INGRESS_VETH" -j DROP || return 1
     _ingress_step ip route replace local 0.0.0.0/0 dev lo table "$INGRESS_TABLE" || return 1
     ip rule show 2>/dev/null | grep -q "^$INGRESS_PREF:.* iif $INGRESS_VETH .*lookup $INGRESS_TABLE" \
@@ -2132,6 +2194,7 @@ After=network-online.target
 [Service]
 Type=oneshot
 ExecStart=$BIN_DIR/proxy-unifi _fw-reconcile
+TimeoutStartSec=5min
 EOF
     atomic_write "$GUARD_TIMER_FILE" 644 <<EOF || fatal "could not write firewall guard timer"
 [Unit]
@@ -2184,7 +2247,10 @@ rebuild_active_config() {
     case "$(current_engine)" in xray|singbox) : ;; *) return 0 ;; esac
     [ -s "$OUTBOUND_LINK" ] && [ -f "$CONFIG" ] || return 0
     ensure_run_dir
-    ( _build_config_file "$OUTBOUND_LINK" ) >/dev/null 2>"$RUN_DIR/rebuild.err" && return 0
+    # Outside a transaction nothing else removes a refused candidate (it holds
+    # the WireGuard key); an accepted one has been moved to $CONFIG.
+    ( tmpcfg=""; trap '[ -z "$tmpcfg" ] || rm -f "$tmpcfg"' EXIT; _build_config_file "$OUTBOUND_LINK" ) \
+        >/dev/null 2>"$RUN_DIR/rebuild.err" && return 0
     _rb="$(head -n 1 "$RUN_DIR/rebuild.err" | tr -d '\033' | sed 's/\[[0-9;]*m//g')"
     c_ylw "Kept the current config: the saved link does not build with this version (${_rb#*error: })."
 }
@@ -2615,7 +2681,7 @@ restart_service() {
 # What the health check saw, for the error a failed start ends with.
 health_why() {
     _hw_unit="$(systemctl show -p ActiveState -p MainPID "$SERVICE_NAME" 2>/dev/null | tr '\n' ' ')"
-    _hw_port="$(ss -lunp 2>/dev/null | awk -v p=":$WG_PORT" 'index($0, p) { $1 = $1; print }' | head -n 2 | paste -sd '|' -)"
+    _hw_port="$(ss -lunp 2>/dev/null | awk -v port="$WG_PORT" '$0 ~ (":" port "([[:space:]]|$)") { $1 = $1; print }' | head -n 2 | paste -sd '|' -)"
     if ingress_active; then _hw_ki=on; else _hw_ki=off; fi
     echo "${_hw_unit}UDP $WG_PORT: ${_hw_port:-no listener}; kernel ingress $_hw_ki"
 }
@@ -4852,6 +4918,7 @@ After=network-online.target
 [Service]
 Type=oneshot
 ExecStart=$BIN_DIR/proxy-unifi fallback-check
+TimeoutStartSec=20min
 Nice=10
 # No "started/finished" pair every interval in the journal. The run's own output
 # (switches, errors) is logged at notice, so it stays.
@@ -4906,9 +4973,8 @@ fallback_detach() {
 # 0 when a live process holds the CLI lock.
 lock_busy() {
     [ -d "$LOCK_DIR" ] || return 1
-    _lb="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
-    case "$_lb" in ""|*[!0-9]*) return 0 ;; esac
-    kill -0 "$_lb" 2>/dev/null
+    lock_owner_alive "$LOCK_DIR" && return 0
+    [ $? = 2 ]
 }
 
 # One watchdog run (the timer's job). It never waits: a held lock means the
@@ -4963,10 +5029,10 @@ cmd_uninstall() {
     done
     systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null \
         && fatal "service is still running; refusing to remove its unit"
+    disable_guard_timer
     ingress_down                    # the stop hook already did; this covers a killed core
     fw_unlock                       # drop the userspace-core firewall guard, if any
     rm -rf "$INGRESS_RUN"
-    disable_guard_timer
     systemctl disable --now "$FB_SERVICE_NAME.timer" "$SERVICE_NAME-autoupdate.timer" >/dev/null 2>&1 || true
     rm -f "$SERVICE_FILE" "$REFRESH_SERVICE_FILE" "$REFRESH_TIMER_FILE" "$ONBOOT_DST" \
         "$FB_SERVICE_FILE" "$FB_TIMER_FILE" "$AU_SERVICE_FILE" "$AU_TIMER_FILE"
@@ -4988,7 +5054,7 @@ case "$cmd" in
     # to the installer.
     sub-refresh-auto|_fallback-probe|fallback-check|_auto-update) need_root ;;
     # The guard timer's 30 s runs skip a held lock: that operation restarts what it changes.
-    _fw-reconcile) need_root; if lock_busy; then exit 0; fi; acquire_lock; recover_transaction ;;
+    _fw-reconcile) need_root; if lock_busy; then FW_BUSY=1; else acquire_lock; recover_transaction; fi ;;
     _update|install-binary|install-service|boot-recover|_fallback-apply)
         need_root; acquire_lock; recover_transaction ;;
     *) err "proxy has no command '$cmd': run 'proxy' for the menu"; exit 1 ;;
@@ -5006,7 +5072,7 @@ case "$cmd" in
     install-binary)  cmd_install_binary ;;
     install-service) install_service ;;
     boot-recover)    boot_recover ;;
-    _fw-reconcile)   fw_reconcile ;;
+    _fw-reconcile)   if [ -n "${FW_BUSY:-}" ]; then fw_guard_repair; else fw_reconcile; fi ;;
     fallback-check)  fallback_check ;;
     _fallback-probe) _fallback_probe "${1:-}" "${2:-}" "${3:-}" ;;
     _fallback-apply) _fallback_apply "${1:-}" "${2:-}" "${3:-}" ;;

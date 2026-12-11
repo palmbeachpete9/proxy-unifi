@@ -27,7 +27,7 @@ from proxylib import (die, b64decode_any, flat_query, qg, safe_urlsplit,
                       shadowsocks_credentials, add_secret_file_arguments,
                       load_generator_inputs, handle_common_generator_modes,
                       validate_xhttp_download_settings, shadowsocks_engine,
-                      bool_option, check_field_spelling, has_control_chars,
+                      bool_option, check_field_spelling, has_control_chars, reject_insecure_tls,
                       LOCAL_PATH_FIELDS, PATHLIKE_KEY)
 
 
@@ -70,6 +70,7 @@ def _validate_json_option(value, path, depth=0):
             if not isinstance(key, str):
                 die("share-link JSON option contains a non-string key")
             check_field_spelling(path, key, folded)
+            reject_insecure_tls(path, key, child)
             if (key in LOCAL_PATH_FIELDS or PATHLIKE_KEY.search(key)) \
                     and child not in (None, "", []):
                 die("share-link JSON option contains an unsafe local path field")

@@ -396,7 +396,7 @@ Run `proxy`: everything is in its menu.
   fix in `v26.7.11`; that release and the project-owned AWG core use embedded
   per-architecture hashes. Newer Xray releases must match GitHub's asset digest
   and Xray's sidecar checksum. sing-box is pinned to `v1.13.21` (1.14.3 does not
-  open its WireGuard port on a Dream Router 7) and must match GitHub's digest.
+  open its WireGuard port on a Dream Router 7) and its per-architecture hashes.
 
 ## Persistence
 
@@ -436,7 +436,9 @@ again does the same by hand:
 curl -fsSL https://raw.githubusercontent.com/palmbeachpete9/proxy-unifi/main/install.sh | sh
 ```
 
-Remote installer files are pinned to one immutable GitHub commit for each run.
+Remote installer files are pinned to one immutable GitHub commit for each run;
+a file taken from the jsDelivr mirror is used only when it matches GitHub's
+record of that commit.
 Core archives and geo assets must pass their published SHA-256 checks before
 activation, and failed core/service updates restore the previous files.
 

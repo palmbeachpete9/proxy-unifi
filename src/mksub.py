@@ -498,7 +498,7 @@ def _meta_from_headers(headers):
     meta = {}
     if headers:
         iv = str(headers.get("profile-update-interval", "")).strip()
-        if iv and len(iv) <= 6 and iv.isdigit():
+        if re.fullmatch(r"[0-9]{1,6}", iv):
             hours = int(iv)
             if 1 <= hours <= 8760:
                 meta["interval_hours"] = hours
@@ -731,8 +731,7 @@ def _public_ips(host, deadline):
         if addr in seen:
             continue
         seen.add(addr)
-        ip = ipaddress.ip_address(addr)
-        if not allow_private and not ip.is_global:
+        if not allow_private and is_non_public_host(addr):
             die("refusing to fetch: %s resolves to a non-public address" % host)
         out.append((fam, info[4]))
     if not out:

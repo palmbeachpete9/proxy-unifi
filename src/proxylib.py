@@ -17,6 +17,7 @@ Stdlib only (Python 3.9+).
 """
 
 import base64
+import copy
 import ipaddress
 import json
 import os
@@ -74,7 +75,8 @@ for _name in ("log", "api", "dns", "routing", "policy", "inbounds", "outbounds",
               "localPort", "user", "type", "remarks",
               "dnsLog", "access", "error", "loglevel", "downloadSettings", "unixSettings",
               "dsSettings", "certificateFile", "keyFile", "masterKeyLog", "socketPath",
-              "unixSocket", "unixSocketPath"):
+              "unixSocket", "unixSocketPath", "pinnedPeerCertSha256", "serverName",
+              "allowInsecure", "finalRules", "connectivity"):
     CHECKED_FIELDS.setdefault(_name.casefold(), set()).add(_name)
 
 
@@ -302,7 +304,54 @@ def is_non_public_host(host):
         address = ipaddress.ip_address(candidate)
     except ValueError:
         address = _legacy_ipv4(candidate)
-    return address is not None and not address.is_global
+    # is_global still counts multicast and NAT64 (which can map to any IPv4
+    # address, 127.0.0.1 included) as public.
+    return address is not None and (not address.is_global or address.is_multicast
+                                     or any(address in net for net in _NAT64))
+
+
+_NAT64 = (ipaddress.ip_network("64:ff9b::/96"), ipaddress.ip_network("64:ff9b:1::/48"))
+
+# Xray's own list (common/geodata: GetPrivateIPMatcher). Since v26.7.11 its
+# direct (freedom) outbound blocks these targets for traffic from WireGuard
+# inbounds only, so for everything else (observatory probes, redirects, a
+# kernel-ingress dokodemo inbound) proxy-unifi adds the block to the outbound.
+XRAY_PRIVATE_IPS = ["0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+                    "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24",
+                    "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24",
+                    "224.0.0.0/3", "::/127", "fc00::/7", "fe80::/10", "ff00::/8"]
+XRAY_DIRECT_PROTOCOLS = ("freedom", "direct")   # Xray reads protocol names in any case
+
+
+def is_xray_direct(outbound):
+    return str(outbound.get("protocol", "")).lower() in XRAY_DIRECT_PROTOCOLS
+
+
+def block_private_targets(outbound, first=True):
+    """A copy of a direct outbound whose final rules block private and loopback
+    targets. Xray takes the first matching rule: for provider data the block
+    comes first, so no allow of theirs precedes it. first=False puts it last,
+    the place of Xray's own default for traffic from a WireGuard inbound, which
+    the config's own rules override: the kernel overlay keeps that default for
+    a config this project generated or already cleaned."""
+    guarded = copy.deepcopy(outbound)
+    settings = guarded.setdefault("settings", {})
+    rules = settings.get("finalRules") if isinstance(settings, dict) else None
+    if not isinstance(settings, dict) or not isinstance(rules or [], list):
+        raise ValueError("unexpected direct outbound settings")
+    block = {"action": "block", "ip": list(XRAY_PRIVATE_IPS)}
+    rules = list(rules or [])
+    if first:
+        rules = [block] + [rule for rule in rules if rule != block]
+    elif not rules or rules[-1] != block:
+        rules.append(block)
+    settings["finalRules"] = rules
+    return guarded
+
+
+def reject_insecure_tls(path, key, value):
+    if key == "allowInsecure" and value:
+        die("%s.allowInsecure asks to skip certificate verification; not allowed" % path)
 
 
 def validate_xhttp_download_settings(value):
