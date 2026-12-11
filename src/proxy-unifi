@@ -1022,11 +1022,24 @@ _install_core() {   # <label> <live binary> <archive URL> <sha256> <version text
     return 1
 }
 
+# The pinned sing-box archives' SHA-256, like Xray's: a replaced release
+# asset gets a new GitHub digest, not a new one here. Raising SINGBOX_TAG
+# needs these too (an unknown tag installs nothing).
+singbox_sha256() {   # <sb_arch>
+    [ "$SINGBOX_TAG" = v1.13.21 ] || return 1
+    case "$1" in
+        amd64) echo "24f9ef8e7234e13e71e74c3598a4164c5fe07b7b67ccc6e96cf68b54789f72cd" ;;
+        arm64) echo "3e30b876c9a93c19e503e2a2d6249cf05e6a26766553d4b61e1daf48223f304f" ;;
+        armv7) echo "a3edb2a40eeba461fa9c6e9e0fc97217e355154132a588abf89fc4f3f4d0240f" ;;
+        *) return 1 ;;
+    esac
+}
+
 cmd_install_singbox() {
     _sa="$(sb_arch)"; _asset="sing-box-${SINGBOX_TAG#v}-linux-${_sa}.tar.gz"
     info "downloading sing-box ${SINGBOX_TAG} (${_sa}) ..."
-    _want="$(github_asset_digest SagerNet/sing-box "$SINGBOX_TAG" "$_asset" 2>/dev/null)" \
-        || { err "could not obtain sing-box's GitHub asset digest"; return 1; }
+    _want="$(singbox_sha256 "$_sa")" \
+        || { err "no pinned sing-box ${SINGBOX_TAG} digest for $_sa"; return 1; }
     _install_core sing-box "$SBIN" "$SINGBOX_RELEASES/download/$SINGBOX_TAG/$_asset" "$_want" \
         "version ${SINGBOX_TAG#v}" singbox
 }
@@ -1428,6 +1441,8 @@ ConditionPathExistsGlob=$SUB_DIR/*/url.txt
 [Service]
 Type=oneshot
 ExecStart=$BIN_DIR/proxy-unifi sub-refresh-auto
+# A hung run would stop the timer for good: oneshot units wait forever by default.
+TimeoutStartSec=30min
 Nice=10
 IOSchedulingClass=best-effort
 IOSchedulingPriority=7
@@ -2168,6 +2183,7 @@ After=network-online.target
 [Service]
 Type=oneshot
 ExecStart=$BIN_DIR/proxy-unifi _fw-reconcile
+TimeoutStartSec=5min
 EOF
     atomic_write "$GUARD_TIMER_FILE" 644 <<EOF || fatal "could not write firewall guard timer"
 [Unit]
@@ -2220,7 +2236,10 @@ rebuild_active_config() {
     case "$(current_engine)" in xray|singbox) : ;; *) return 0 ;; esac
     [ -s "$OUTBOUND_LINK" ] && [ -f "$CONFIG" ] || return 0
     ensure_run_dir
-    ( _build_config_file "$OUTBOUND_LINK" ) >/dev/null 2>"$RUN_DIR/rebuild.err" && return 0
+    # Outside a transaction nothing else removes a refused candidate (it holds
+    # the WireGuard key); an accepted one has been moved to $CONFIG.
+    ( tmpcfg=""; trap '[ -z "$tmpcfg" ] || rm -f "$tmpcfg"' EXIT; _build_config_file "$OUTBOUND_LINK" ) \
+        >/dev/null 2>"$RUN_DIR/rebuild.err" && return 0
     _rb="$(head -n 1 "$RUN_DIR/rebuild.err" | tr -d '\033' | sed 's/\[[0-9;]*m//g')"
     c_ylw "Kept the current config: the saved link does not build with this version (${_rb#*error: })."
 }
@@ -4888,6 +4907,7 @@ After=network-online.target
 [Service]
 Type=oneshot
 ExecStart=$BIN_DIR/proxy-unifi fallback-check
+TimeoutStartSec=20min
 Nice=10
 # No "started/finished" pair every interval in the journal. The run's own output
 # (switches, errors) is logged at notice, so it stays.

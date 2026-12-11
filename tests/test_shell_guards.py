@@ -218,6 +218,59 @@ class InstallerRollbackTests(unittest.TestCase):
                     self.assertEqual(reloads, ["daemon-reload old"], calls)
 
 
+class UnitTests(unittest.TestCase):
+    def test_every_oneshot_unit_has_a_start_timeout(self):
+        # A oneshot unit waits forever by default, and its timer never fires again.
+        services = re.findall(r"^\[Service\]\n(.*?)^EOF$", CLI, re.M | re.S)
+        oneshots = [body for body in services if "Type=oneshot" in body]
+        self.assertGreaterEqual(len(oneshots), 4)
+        for body in oneshots:
+            self.assertRegex(body, r"(?m)^TimeoutStartSec=\d+min$", body)
+
+
+class CorePinTests(unittest.TestCase):
+    def test_sing_box_archives_are_checked_against_pinned_digests(self):
+        install = function(CLI, "cmd_install_singbox")
+        self.assertNotIn("github_asset_digest", install)
+        self.assertIn("singbox_sha256", install)
+        tag = re.search(r'^SINGBOX_TAG="(v[0-9.]+)"', CLI, re.M).group(1)
+        self.assertIn(tag, function(CLI, "singbox_sha256"))
+        for shell in SHELLS:
+            for arch in ("amd64", "arm64", "armv7"):
+                with self.subTest(shell=shell, arch=arch):
+                    out = subprocess.run([shell, "-c", 'SINGBOX_TAG=%s\n%s\nsingbox_sha256 %s'
+                                          % (tag, function(CLI, "singbox_sha256"), arch)],
+                                         text=True, stdout=subprocess.PIPE, timeout=10)
+                    self.assertRegex(out.stdout.strip(), r"^[0-9a-f]{64}$")
+            out = subprocess.run([shell, "-c", 'SINGBOX_TAG=v0.0.1\n%s\nsingbox_sha256 arm64'
+                                  % function(CLI, "singbox_sha256")], timeout=10)
+            self.assertNotEqual(out.returncode, 0, "a new tag needs new digests")
+
+
+class RebuildTests(unittest.TestCase):
+    def test_a_refused_rebuild_leaves_no_candidate_config(self):
+        # The candidate holds the WireGuard private key; boot recovery runs
+        # this outside a transaction, so nothing else would remove it.
+        with tempfile.TemporaryDirectory(prefix="proxy-rebuild-") as tmp:
+            etc = Path(tmp) / "etc"
+            etc.mkdir()
+            (etc / "link.txt").write_text("vless://x\n")
+            (etc / "config.json").write_text("{}\n")
+            script = ("ETC_DIR=%s OUTBOUND_LINK=%s/link.txt CONFIG=%s/config.json RUN_DIR=%s\n"
+                      "current_engine() { echo xray; }\nensure_run_dir() { :; }\nc_ylw() { :; }\n"
+                      "err() { echo \"error: $*\" >&2; }\nfatal() { err \"$*\"; exit 1; }\n"
+                      "_build_config_file() { tmpcfg=\"$(mktemp \"$ETC_DIR/.cfg.XXXXXX\")\"; "
+                      "echo secret > \"$tmpcfg\"; fatal 'refused'; }\n"
+                      % (etc, etc, etc, tmp) + function(CLI, "rebuild_active_config")
+                      + "\nrebuild_active_config\n")
+            for shell in SHELLS:
+                with self.subTest(shell=shell):
+                    result = subprocess.run([shell, "-c", script], text=True, timeout=10,
+                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(sorted(p.name for p in etc.iterdir()), ["config.json", "link.txt"])
+
+
 class HealthReasonTests(unittest.TestCase):
     def test_reason_lists_only_the_wireguard_port(self):
         script = ("WG_PORT=5182 SERVICE_NAME=proxy-unifi\n"
