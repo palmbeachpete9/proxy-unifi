@@ -2389,7 +2389,9 @@ sc = mkjson.sanitize_provider(evil)
 assert "inbounds" not in sc, "provider inbounds must be stripped"
 for k in ("api", "stats", "metrics", "policy", "reverse"):
     assert k not in sc, "%s must be stripped" % k
-assert sc["outbounds"] == evil["outbounds"] and sc["routing"] == evil["routing"]  # resolution intact
+# resolution intact; direct outbounds only gain the block of private targets
+assert sc["outbounds"] == [mkjson.block_private_targets(o) if mkjson.is_xray_direct(o) else o
+                           for o in evil["outbounds"]] and sc["routing"] == evil["routing"]
 # source/user routing must be rejected
 bad = json.loads(json.dumps(prof))
 bad["routing"]["rules"].append({"type": "field", "source": ["10.0.0.0/8"], "outboundTag": "direct"})
@@ -2832,7 +2834,7 @@ EOF
          --out-provider "$_d/pool/01-provider.json" --out-overlay "$_d/pool/99-overlay.json" \
          --port 51821 --secret-key-file "$_d/sk" --peer-pubkey-file "$_d/pk" >/dev/null 2>&1 \
        && "$XR" run -test -confdir "$_d/pool" >/dev/null 2>&1 \
-       && ! grep -q '0\.0\.0\.0' "$_d/pool/01-provider.json" \
+       && ! grep -q '"listen": *"0\.0\.0\.0"' "$_d/pool/01-provider.json" \
        && python3 -c 'import json, sys
 tags = [r.get("inboundTag") for r in json.load(open(sys.argv[1]))["routing"]["rules"]]
 assert tags == [["socks", "http"], None], tags' "$_d/pool/01-provider.json"
@@ -2935,6 +2937,8 @@ EOF
         | python3 -c 'import json, sys
 c = json.load(sys.stdin)
 c["burstObservatory"]["pingConfig"]["destination"] = sys.argv[1]
+for o in c["outbounds"]:   # the stand-in web server is on 127.0.0.1
+    o.get("settings", {}).pop("finalRules", None)
 print(json.dumps(c))' "http://127.0.0.1:$_wp/slow" > "$_d/race-core.json"
     "$XR" run -config "$_d/race-core.json" >/dev/null 2>&1 &
     _rx=$!; _i=0
