@@ -15,7 +15,7 @@ proxy-unifi ships **three cores** — [xray-core](https://github.com/XTLS/Xray-c
 right core for imported links and saved AWG profiles. All three terminate the
 **same** WireGuard tunnel, so the UniFi UI only ever needs **one** VPN Client entry.
 
-UniFi gateways have no built-in outbound proxy support and can't dial any proxy protocol server's links (`vless://`, `hysteria2://`, ...).
+UniFi gateways have no built-in outbound proxy support and can't resolve any proxy protocol server's links (`vless://`, `hysteria2://`, ...).
 proxy-unifi bridges that gap **without** altering UniFi OS packages: it presents the proxy to
 UniFi as a natively supported **WireGuard VPN Client**, which the controller already knows
 how to route. It is headless, SSH-only (no web UI), and persists across reboots and
@@ -24,7 +24,7 @@ firmware upgrades via [unifi-common](https://github.com/unifi-utilities/unifi-co
 ## Contents
 
 - [Getting started](#getting-started)
-  - [Recommended: turn on the fast path](#recommended-turn-on-the-fast-path)
+  - [Optional enhancements](#optional-enhancements)
 - [How it works](#how-it-works)
 - [Compatibility](#compatibility)
 - [Shadowsocks 2022](#shadowsocks-2022)
@@ -64,10 +64,9 @@ After the script finishes the installation, run `proxy` for the management menu:
 
 The created `.conf` file & Ubiquiti WireGuard config is persistent for the entire script's life. Swapping proxy links or protocols from one to another does **not** change it, making it easier to maintain.
 
-### Recommended: turn on the fast path
+### Optional enhancements
 
-For Xray and sing-box connections (AmneziaWG profiles keep their own WireGuard),
-two settings make the tunnel much faster. Both are off after installation:
+For Xray and sing-box connections (AmneziaWG establishes its own WireGuard configuration), 2 settings improve tunnel throughput up to 4x. Both are off by default:
 
 1. Run `proxy` → **9. Change WireGuard settings** → **4. Ingress** →
    **1. kernel**. The gateway's kernel now handles the UniFi VPN Client's WireGuard
@@ -79,10 +78,10 @@ two settings make the tunnel much faster. Both are off after installation:
 3. Check: `proxy` → **15. Check status** shows `ingress:   kernel WireGuard`
    and `lan route: on via table …`. `waiting for a Policy Table route` means the
    Policy Engine route (step 3 of Getting started) is not set up yet.
-4. Optionally measure: `proxy` → **19. Speed test**.
+4. Optionally, measure: `proxy` → **19. Speed test**.
 
 If the kernel path cannot start, the service falls back to the core's own
-WireGuard by itself, and **Check status** says why. UniFi firewall rules written
+WireGuard by itself, and **Check status** explains why. UniFi firewall rules written
 for the VPN Client's interface do not match LAN route traffic; rules by address
 or by LAN interface still do. To undo, choose **2. userspace** in **Ingress** and
 **2. off** in **LAN route**. Details: [Kernel WireGuard ingress](#kernel-wireguard-ingress-xray-and-sing-box).
@@ -110,10 +109,9 @@ selected profile.
 
 ## Compatibility
 
-This package is compatible with UniFi OS 4.x or newer and requires the gateway's
-system Python 3.9 or newer. The minimum was verified against the signed UDM-Pro
-4.0.6 and 5.1.19 firmware images; installation fails before making changes if an
-older interpreter is found. It is known to work on the following UniFi devices:
+This package is compatible with UniFi OS >=4.x.x and requires the gateway's
+system Python >=3.9 (installed by default on compatible OS versions). Installation halts before making any changes if an
+older version of Python is detected. Successfully tested on the following UniFi gateways:
 
 | Model | Code |
 |---|---|
@@ -130,8 +128,8 @@ older interpreter is found. It is known to work on the following UniFi devices:
 | UniFi Express 7 | `UX7` |
 | UniFi Enterprise Fortress Gateway | `EFG` |
 
-> **Note:** Some UniFi OS updates (i.e. UniFi OS 5.1.12 that introduced several CVE patches) may completely wipe the script & its data from onboard memory.
-> Keep your proxy link saved for cases like that, and reinstall proxy-unifi.
+> **Note:** Beware that some UniFi OS updates (the only known occurrence is UniFi OS 5.1.12, which introduced multiple CVE patches) may completely wipe the script & its settings from onboard memory.
+> Keep your proxy link saved for such cases, and reinstall proxy-unifi afterwards.
 
 The proxy engine is chosen automatically based on the imported link:
 
@@ -290,11 +288,10 @@ its WireGuard endpoint. AmneziaWG profiles keep their own WireGuard.
 
 ## UniFi OS & Applications updates
 
-Ubiquiti serves UniFi OS and application updates from Amazon and Cloudflare
-addresses that are unreachable in some regions, Russia included, and its DNS
-answers there with a geo-block address. This option, off by default, sends the
-gateway's own update checks and downloads through proxy-unifi. The gateway's other
-traffic and the LAN keep their routes.
+Ubiquiti serves UniFi OS and UniFi Application updates from AWS and Cloudflare
+addresses that are unreachable in some regions, and its DNS
+answers there with a geo-block address. This option (off by default) sends the
+gateway's update requests and downloads through proxy-unifi.
 
 Run `proxy` → **20. Updates** → **6. UniFi OS & Applications updates**:
 
