@@ -91,6 +91,11 @@ class ProviderProfiles(unittest.TestCase):
         self.assertEqual(direct2["settings"]["finalRules"][1]["action"], "allow")
         self.assertNotIn("settings", out["outbounds"][0].get("settings", {}).get("finalRules", {}))
         self.assertNotIn("finalRules", cfg["outbounds"][1].get("settings", {}))  # input untouched
+        # The kernel overlay keeps Xray's default place for the block: after
+        # the rules of a config this project generated or cleaned.
+        last = proxylib.block_private_targets(cfg["outbounds"][2], first=False)
+        self.assertEqual(last["settings"]["finalRules"], [{"action": "allow", "ip": ["10.1.1.1/32"]}, block])
+        self.assertEqual(proxylib.block_private_targets(last, first=False), last)
         again = mkjson.sanitize_provider(out)
         self.assertEqual(again["outbounds"][1]["settings"]["finalRules"], [block])
         odd = profile()

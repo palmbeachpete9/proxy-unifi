@@ -837,10 +837,11 @@ inbound, = result["inbounds"]
 assert (inbound["tag"], inbound["protocol"], inbound["port"]) == ("in", "dokodemo-door", 41820)
 assert inbound["sniffing"] == wg["sniffing"]
 direct, alias = result["outbounds"]
-# Xray takes the first matching rule: the block precedes the provider's allow.
-assert direct["tag"] == "direct" and direct["settings"]["finalRules"][1] == allow
-assert direct["settings"]["finalRules"][0]["action"] == "block"
-assert {"10.0.0.0/8", "127.0.0.0/8", "192.168.0.0/16"} <= set(direct["settings"]["finalRules"][0]["ip"])
+# Like Xray's own default for WireGuard traffic, the block follows the config's
+# own rules (provider profiles arrive already cleaned, with the block first).
+assert direct["tag"] == "direct" and direct["settings"]["finalRules"][0] == allow
+assert direct["settings"]["finalRules"][1]["action"] == "block"
+assert {"10.0.0.0/8", "127.0.0.0/8", "192.168.0.0/16"} <= set(direct["settings"]["finalRules"][1]["ip"])
 assert alias["tag"] == "alias" and alias["settings"]["finalRules"][0]["action"] == "block"
 # A provider pool's direct outbounds already end with the block: not added twice.
 again = overlay({"inbounds": [wg], "outbounds": [direct]})["outbounds"][0]
@@ -2870,7 +2871,7 @@ for name, tag in (("link.dump", "wg-in"), ("pool.dump", "socks")):
     assert only["sniffing"]["enabled"] is True, only
 def guarded(outbound):
     rules = (outbound.get("settings") or {}).get("finalRules") or []
-    return bool(rules) and rules[0]["action"] == "block" and "127.0.0.0/8" in rules[0]["ip"]
+    return bool(rules) and rules[-1]["action"] == "block" and "127.0.0.0/8" in rules[-1]["ip"]
 # Direct outbounds carry the private-target block, in their original places.
 link = dump("link.dump")["outbounds"]
 assert [o["tag"] for o in link] == ["proxy", "direct", "block"], link
@@ -3052,10 +3053,22 @@ ping_proxy get' sh "$_pd/lib.sh" "$_lo" "$(cat "$_pd/core.port" 2>/dev/null)" "$
     # test core built for that node.
     printf '%s' '{"inbounds":[{"tag":"socks","protocol":"socks","listen":"127.0.0.1","port":10808}],"outbounds":[{"protocol":"freedom","tag":"proxy"}]}' \
         > "$_pd/node.json"
-    # shellcheck disable=SC2016 # $1-$2 expand inside the child shell.
-    _node="$(sh -c '. "$1"; _probe_start 30 256 xraypool "$2" || exit 1
+    # The stand-in web server is on 127.0.0.1, which a pool node's direct
+    # outbound refuses: this test core drops that block.
+    cat > "$_pd/mkjson-open.py" <<PY
+import json, subprocess, sys
+run = subprocess.run([sys.executable, "$SRC/mkjson.py"] + sys.argv[1:], stdout=subprocess.PIPE)
+if run.returncode:
+    sys.exit(run.returncode)
+config = json.loads(run.stdout)
+for outbound in config["outbounds"]:
+    outbound.get("settings", {}).pop("finalRules", None)
+print(json.dumps(config))
+PY
+    # shellcheck disable=SC2016 # $1-$3 expand inside the child shell.
+    _node="$(sh -c '. "$1"; MKJSON="$3"; _probe_start 30 256 xraypool "$2" || exit 1
 _http_probe -X GET --proxy "${_proxy_scheme}://127.0.0.1:${_port}" "$PING_URL"; _ping_cleanup
-echo "$_rc $_code"' sh "$_pd/lib.sh" "$_pd/node.json" 2>&1)"
+echo "$_rc $_code"' sh "$_pd/lib.sh" "$_pd/node.json" "$_pd/mkjson-open.py" 2>&1)"
     unset PING_URL
     kill "$_web" "$_core" 2>/dev/null; wait "$_web" "$_core" 2>/dev/null
     if ! have ss; then printf '  skip proxy ping (ss not installed)\n'

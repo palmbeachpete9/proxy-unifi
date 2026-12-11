@@ -1660,7 +1660,7 @@ for outbound in outbounds:
     if not outbound.get("tag") and len(untagged) != 1:
         sys.exit("an untagged direct outbound sits among other untagged outbounds")
     try:
-        overlay.setdefault("outbounds", []).append(block_private_targets(outbound))
+        overlay.setdefault("outbounds", []).append(block_private_targets(outbound, first=False))
     except ValueError as error:
         sys.exit(str(error))
 json.dump(overlay, sys.stdout, indent=2)

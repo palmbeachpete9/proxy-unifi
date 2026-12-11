@@ -327,17 +327,25 @@ def is_xray_direct(outbound):
     return str(outbound.get("protocol", "")).lower() in XRAY_DIRECT_PROTOCOLS
 
 
-def block_private_targets(outbound):
-    """A copy of a direct outbound whose final rules start by blocking private
-    and loopback targets: Xray takes the first matching rule, so a provider's
-    allow placed before the block would win."""
+def block_private_targets(outbound, first=True):
+    """A copy of a direct outbound whose final rules block private and loopback
+    targets. Xray takes the first matching rule: for provider data the block
+    comes first, so no allow of theirs precedes it. first=False puts it last,
+    the place of Xray's own default for traffic from a WireGuard inbound, which
+    the config's own rules override: the kernel overlay keeps that default for
+    a config this project generated or already cleaned."""
     guarded = copy.deepcopy(outbound)
     settings = guarded.setdefault("settings", {})
     rules = settings.get("finalRules") if isinstance(settings, dict) else None
     if not isinstance(settings, dict) or not isinstance(rules or [], list):
         raise ValueError("unexpected direct outbound settings")
     block = {"action": "block", "ip": list(XRAY_PRIVATE_IPS)}
-    settings["finalRules"] = [block] + [rule for rule in rules or [] if rule != block]
+    rules = list(rules or [])
+    if first:
+        rules = [block] + [rule for rule in rules if rule != block]
+    elif not rules or rules[-1] != block:
+        rules.append(block)
+    settings["finalRules"] = rules
     return guarded
 
 
