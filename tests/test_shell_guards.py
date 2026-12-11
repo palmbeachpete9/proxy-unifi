@@ -91,5 +91,132 @@ class LockTests(unittest.TestCase):
                 self.lock.joinpath("start").write_text("99\n")
 
 
+SHA = "a" * 40
+CURL_STUB = r'''
+bounded_curl() {
+    case "$1" in
+        https://api.github.com/repos/o/r/git/trees/*) _f="$WEB/tree.json" ;;
+        https://cdn.jsdelivr.net/gh/o/r@*) _f="$WEB/cdn/${1#*@*/}" ;;
+        https://raw.githubusercontent.com/o/r/*) _f="$WEB/raw/${1#https://raw.githubusercontent.com/o/r/*/}" ;;
+        *) return 1 ;;
+    esac
+    _f="${_f%%\?*}"
+    echo "$1" >> "$WEB/log"
+    [ -f "$_f" ] && cp "$_f" "$2"
+}
+'''
+
+
+class InstallerSourceTests(unittest.TestCase):
+    """Files fetched one by one (the source archive unreachable) must match
+    GitHub's record of the pinned commit: a CDN copy that differs is not used."""
+
+    def setUp(self):
+        import hashlib, json
+        self.tmp = tempfile.TemporaryDirectory(prefix="proxy-install-")
+        self.addCleanup(self.tmp.cleanup)
+        self.work = Path(self.tmp.name)
+        self.web = self.work / "web"
+        good = b"#!/bin/sh\necho good\n"
+        self.good = good
+        for side in ("cdn", "raw"):
+            (self.web / side / "src").mkdir(parents=True)
+            (self.web / side / "src" / "proxy-unifi").write_bytes(good)
+        blob = hashlib.sha1(b"blob %d\0" % len(good) + good).hexdigest()
+        tree = {"sha": SHA, "truncated": False,
+                "tree": [{"path": "src/proxy-unifi", "type": "blob", "sha": blob}]}
+        (self.web / "tree.json").write_text(json.dumps(tree))
+        (self.work / "wd").mkdir()
+
+    def run_fetch(self, shell):
+        names = ["pin_sources", "verify_blob", "fetch_remote", "fetch"]
+        script = self.work / "case.sh"
+        script.write_text("set -eu\nPROJECT_REPO=o/r\nPYTHON=python3\nWORKDIR=%s\nWEB=%s\n"
+                          "REPO_RAW=unused\nSCRIPT_DIR=''\nSOURCE_DIR=''\nCACHEBUST=1\n"
+                          % (self.work / "wd", self.web) + CURL_STUB
+                          + "\n".join(function(INSTALLER, n) for n in names)
+                          + '\npin_sources %s\nfetch proxy-unifi "$WORKDIR/out" 0755\n' % SHA)
+        result = subprocess.run([shell, str(script)], text=True, timeout=30,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        out = self.work / "wd" / "out"
+        return result, (out.read_bytes() if out.exists() else None)
+
+    def reset(self):
+        for path in (self.work / "wd").iterdir():
+            path.unlink()
+        (self.web / "log").unlink(missing_ok=True)
+
+    def test_tampered_cdn_copy_falls_back_to_github(self):
+        (self.web / "cdn" / "src" / "proxy-unifi").write_bytes(b"#!/bin/sh\necho evil\n")
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                self.reset()
+                result, data = self.run_fetch(shell)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(data, self.good)
+
+    def test_matching_cdn_copy_is_used(self):
+        (self.web / "raw" / "src" / "proxy-unifi").unlink()
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                self.reset()
+                result, data = self.run_fetch(shell)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(data, self.good)
+
+    def test_without_githubs_record_the_cdn_is_not_used(self):
+        (self.web / "tree.json").unlink()
+        (self.web / "cdn" / "src" / "proxy-unifi").write_bytes(b"#!/bin/sh\necho evil\n")
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                self.reset()
+                result, data = self.run_fetch(shell)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(data, self.good)
+                self.assertNotIn("jsdelivr", (self.web / "log").read_text())
+
+    def test_a_tampered_github_copy_is_refused_too(self):
+        for side in ("cdn", "raw"):
+            (self.web / side / "src" / "proxy-unifi").write_bytes(b"#!/bin/sh\necho evil\n")
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                self.reset()
+                result, data = self.run_fetch(shell)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIsNone(data)
+
+
+class InstallerRollbackTests(unittest.TestCase):
+    def test_systemd_reloads_after_the_old_units_are_back(self):
+        with tempfile.TemporaryDirectory(prefix="proxy-rollback-") as tmp:
+            work = Path(tmp)
+            backup, units = work / "backup", work / "units"
+            backup.mkdir()
+            units.mkdir()
+            (backup / "snapshotted").write_text("")
+            (backup / "a.service.present").write_text("")
+            (backup / "a.service").write_text("old\n")
+            (units / "a.service").write_text("new\n")
+            marker = work / "marker"
+            marker.write_text("")
+            body = function(INSTALLER, "restore_service_state").replace("/etc/systemd/system", str(units))
+            for shell in SHELLS:
+                with self.subTest(shell=shell):
+                    (units / "a.service").write_text("new\n")
+                    log = work / "log"
+                    log.write_text("")
+                    script = work / "case.sh"
+                    script.write_text(
+                        "UNITS=a.service\nSERVICE_STATE_MARKER=%s\nSERVICE_STATE_BACKUP=%s\n"
+                        "systemctl() { echo \"$* $(cat %s/a.service)\" >> %s; }\n%s\n"
+                        "restore_service_state\n" % (marker, backup, units, log, body))
+                    result = subprocess.run([shell, str(script)], text=True, timeout=20,
+                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    calls = log.read_text().splitlines()
+                    reloads = [c for c in calls if c.startswith("daemon-reload")]
+                    self.assertEqual(reloads, ["daemon-reload old"], calls)
+
+
 if __name__ == "__main__":
     unittest.main()
