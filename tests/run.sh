@@ -837,9 +837,10 @@ inbound, = result["inbounds"]
 assert (inbound["tag"], inbound["protocol"], inbound["port"]) == ("in", "dokodemo-door", 41820)
 assert inbound["sniffing"] == wg["sniffing"]
 direct, alias = result["outbounds"]
-assert direct["tag"] == "direct" and direct["settings"]["finalRules"][0] == allow
-assert direct["settings"]["finalRules"][1]["action"] == "block"
-assert {"10.0.0.0/8", "127.0.0.0/8", "192.168.0.0/16"} <= set(direct["settings"]["finalRules"][1]["ip"])
+# Xray takes the first matching rule: the block precedes the provider's allow.
+assert direct["tag"] == "direct" and direct["settings"]["finalRules"][1] == allow
+assert direct["settings"]["finalRules"][0]["action"] == "block"
+assert {"10.0.0.0/8", "127.0.0.0/8", "192.168.0.0/16"} <= set(direct["settings"]["finalRules"][0]["ip"])
 assert alias["tag"] == "alias" and alias["settings"]["finalRules"][0]["action"] == "block"
 # A provider pool's direct outbounds already end with the block: not added twice.
 again = overlay({"inbounds": [wg], "outbounds": [direct]})["outbounds"][0]
@@ -2869,7 +2870,7 @@ for name, tag in (("link.dump", "wg-in"), ("pool.dump", "socks")):
     assert only["sniffing"]["enabled"] is True, only
 def guarded(outbound):
     rules = (outbound.get("settings") or {}).get("finalRules") or []
-    return bool(rules) and rules[-1]["action"] == "block" and "127.0.0.0/8" in rules[-1]["ip"]
+    return bool(rules) and rules[0]["action"] == "block" and "127.0.0.0/8" in rules[0]["ip"]
 # Direct outbounds carry the private-target block, in their original places.
 link = dump("link.dump")["outbounds"]
 assert [o["tag"] for o in link] == ["proxy", "direct", "block"], link
