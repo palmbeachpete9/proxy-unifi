@@ -115,21 +115,13 @@ INGRESS_LR_SRC="169.254.77.10"                  # LAN route traffic's source tow
 INGRESS_MTU="1500"                              # the veth pairs; the tunnel's MTU is set per route
 INGRESS_RT_METRIC="1"                           # wins over UniFi's own route in its client table
 HOST_MOUNT_NS="/proc/1/ns/mnt"                  # the mount namespace named netns live in
-GW_MARK="0x8000/0x8000"
 GW_TABLE="7708"
-GW_PREF="20"
-GW_OUT_CHAIN="PROXY_UNIFI_GW"
-GW_NAT_CHAIN="PROXY_UNIFI_GW_NAT"
-GW_V6_CHAIN="PROXY_UNIFI_GW6"
-GW_SET_V4="pu_gw_v4"
-GW_SET_V6="pu_gw_v6"
-GW_DNSMASQ_OVERRIDE="${GW_DNSMASQ_DIR:-}"
-GW_DNSMASQ_DHCP_DIR="/run/dnsmasq.dhcp.conf.d"
-GW_DNSMASQ_LEGACY_DIR="/run/dnsmasq.conf.d"
-GW_DNSMASQ_DROP_IN="99-proxy-unifi-gw.conf"
+GW_PREF="20"   # 20 sends the gateway's own connections to GW_TABLE; 19 skips it for the core's user (to 21)
+GW_HOSTS="/etc/hosts"
+GW_HOSTS_TAG="# proxy-unifi: UniFi updates"
 GW_STATE="$INGRESS_RUN/gw-routes"
+GW_RESOLVED="$INGRESS_RUN/gw-routes.resolved"   # the domain list last asked through the tunnel
 GW_ERROR="$INGRESS_RUN/gw-routes.error"
-GW_REFUSED="$INGRESS_RUN/gw-routes.refused"   # a drop-in dnsmasq did not come back with
 
 SUB_USER_AGENT_DEFAULT="Happ/2.0"
 SUB_USER_AGENT_LEGACY_DEFAULT="proxy-unifi/1.1"
@@ -1593,203 +1585,112 @@ fw_reconcile() {
     gw_routes_reconcile "$_fr_state" || true
 }
 
-# Gateway-only domain routes. dnsmasq supplies the addresses as it answers DNS.
-_gw_rule() {   # <iptables binary> <table> <-A|-I> <chain> <rule...>
-    _gr_ipt="$1"; _gr_table="$2"; _gr_op="$3"; _gr_chain="$4"; shift 4
-    "$_gr_ipt" -w -t "$_gr_table" -C "$_gr_chain" "$@" 2>/dev/null \
-        || "$_gr_ipt" -w -t "$_gr_table" "$_gr_op" "$_gr_chain" "$@" 2>/dev/null
-}
-
-_gw_chain_down() {   # <iptables binary> <table> <parent> <chain>
-    have "$1" || return 0
-    while "$1" -w -t "$2" -D "$3" -j "$4" 2>/dev/null; do :; done
-    "$1" -w -t "$2" -F "$4" 2>/dev/null || true
-    "$1" -w -t "$2" -X "$4" 2>/dev/null || true
-}
-
+# UniFi OS & Applications updates (Updates > 6). Ubiquiti's update hosts are
+# blocked by address in some regions, and its DNS answers there with a geo-block
+# address. proxy-unifi asks for their addresses through the tunnel and pins them
+# in /etc/hosts, which every program on the gateway reads first, whatever DNS it
+# uses (dnsmasq, Tailscale, the ISP's). Routing rules send the gateway's own
+# connections to those addresses through the tunnel. The rules decide when a
+# connection starts, by user: UniFi kernels lack the iptables owner match, and
+# their re-route after a firewall mark forgets the user.
 _gw_error() {
     printf '%s\n' "$*" | atomic_write "$GW_ERROR" 644 || err "$*"
     return 1
 }
 
-_gw_dnsmasq_ps() {
-    ps -eo pid=,stat=,args= 2>/dev/null | awk '$2 !~ /^Z/ && $3 ~ /(^|\/)dnsmasq$/'
+_gw_pins() {   # "address name" lines proxy-unifi wrote to /etc/hosts
+    awk -v tag="$GW_HOSTS_TAG" 'index($0, tag) { print $1, $2 }' "$GW_HOSTS" 2>/dev/null
 }
 
-_gw_dnsmasq_dir() {
-    if [ -n "$GW_DNSMASQ_OVERRIDE" ]; then
-        printf '%s\n' "$GW_DNSMASQ_OVERRIDE"
-        return
-    fi
-    _gd_dir="$(_gw_dnsmasq_ps | awk '
-        { for (i = 4; i <= NF; i++) {
-            if ($i ~ /^--conf-dir=/) dir = substr($i, 12)
-            else if ($i == "--conf-dir" && i < NF) { i++; dir = $i }
-            else continue
-            sub(/,.*/, "", dir); print dir
-        } }' | while IFS= read -r _gd_candidate; do
-            if [ -d "$_gd_candidate" ]; then printf '%s\n' "$_gd_candidate"; break; fi
-        done)"
-    if [ -n "$_gd_dir" ]; then printf '%s\n' "$_gd_dir"
-    elif [ -d "$GW_DNSMASQ_DHCP_DIR" ]; then printf '%s\n' "$GW_DNSMASQ_DHCP_DIR"
-    else printf '%s\n' "$GW_DNSMASQ_LEGACY_DIR"; fi
+_gw_hosts_write() {   # <"address name" lines>: they replace proxy-unifi's; other lines stay as they are
+    _gh_new="$(awk -v tag="$GW_HOSTS_TAG" '!index($0, tag)' "$GW_HOSTS" 2>/dev/null
+        printf '%s\n' "$1" | awk -v tag="$GW_HOSTS_TAG" 'NF == 2 { printf "%s\t%s\t%s\n", $1, $2, tag }')"
+    [ "$_gh_new" != "$(cat "$GW_HOSTS" 2>/dev/null)" ] || return 0
+    printf '%s\n' "$_gh_new" | atomic_write "$GW_HOSTS" 644
 }
 
-# The dnsmasq that reads the drop-in directory; every dnsmasq when none names it.
-_gw_dnsmasq_pids() {
-    _gw_dnsmasq_ps | awk -v dir="$GW_DNSMASQ_DIR" '
-        { all = all " " $1 } index($0, dir) { own = own " " $1 }
-        END { out = (own != "" ? own : all); sub(/^ /, "", out); print out }'
+# Asks <resolver> for the IPv4 addresses of <names> through <interface>, all at
+# once, 3 s at most; prints "address name" for public addresses only.
+_gw_resolve() {   # <interface> <resolver[:port]> <names, comma-separated>
+    py - "$@" 2>/dev/null <<'PYEOF'
+import ipaddress, os, select, socket, struct, sys, time
+
+iface, server, names = sys.argv[1], sys.argv[2], [n for n in sys.argv[3].split(",") if n]
+host, _, port = server.partition(":")
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+if iface:
+    sock.setsockopt(socket.SOL_SOCKET, getattr(socket, "SO_BINDTODEVICE", 25), iface.encode())
+pending = {}
+for name in names:
+    qid = int.from_bytes(os.urandom(2), "big")
+    while qid in pending:
+        qid = (qid + 1) & 0xFFFF
+    pending[qid] = name
+    labels = b"".join(bytes([len(label)]) + label.encode() for label in name.split("."))
+    sock.sendto(struct.pack(">6H", qid, 0x0100, 1, 0, 0, 0) + labels + b"\0\0\1\0\1",
+                (host, int(port or 53)))
+
+
+def skip_name(data, pos):
+    while data[pos] and data[pos] < 0xC0:
+        pos += data[pos] + 1
+    return pos + (2 if data[pos] >= 0xC0 else 1)
+
+
+deadline = time.monotonic() + 3
+while pending:
+    left = deadline - time.monotonic()
+    if left <= 0 or not select.select([sock], [], [], left)[0]:
+        break
+    data, sender = sock.recvfrom(4096)
+    try:
+        qid, flags, questions, answers = struct.unpack(">4H", data[:8])
+        if sender[0] != host or qid not in pending or not flags & 0x8000:
+            continue
+        name = pending.pop(qid)
+        if flags & 0xF:
+            continue
+        pos = 12
+        for _ in range(questions):
+            pos = skip_name(data, pos) + 4
+        for _ in range(answers):
+            pos = skip_name(data, pos)
+            rtype, _, _, size = struct.unpack(">HHIH", data[pos:pos + 10])
+            pos += 10
+            if rtype == 1 and size == 4:
+                address = ipaddress.IPv4Address(data[pos:pos + 4])
+                if address.is_global:
+                    print(address, name)
+            pos += size
+    except (IndexError, ValueError, struct.error):
+        continue
+PYEOF
 }
 
-_gw_dnsmasq_reload() {   # <systemd or the current dnsmasq PIDs>
-    if [ "$1" = systemd ]; then
-        systemctl restart dnsmasq.service >/dev/null 2>&1
-        return
-    fi
-    for _gd_pid in $1; do kill -TERM "$_gd_pid" 2>/dev/null || return 1; done
-    # ubios-udapi-server supervises dnsmasq and starts it again after TERM.
-    for _gd_wait in 1 2 3 4 5 6 7 8 9 10; do
-        sleep 1
-        if _gw_dnsmasq_ps | awk -v old="$1" '
-            BEGIN { n = split(old, pids, /[[:space:]]+/); for (i = 1; i <= n; i++) previous[pids[i]] = 1 }
-            $1 in previous { old_running = 1 }
-            !($1 in previous) { respawned = 1 }
-            END { exit !(respawned && !old_running) }'; then
-            return 0
-        fi
-    done
-    return 1
+_gw_rule() {   # <pref> <what the rule shows> <ip rule arguments...>
+    _gr_pref="$1"; _gr_show="$2"; shift 2
+    ip rule show | awk -v pref="$_gr_pref:" -v show="$_gr_show" '$1 == pref && index($0, show) { found = 1 } END { exit !found }' \
+        || ip rule add pref "$_gr_pref" "$@"
 }
 
-_gw_dnsmasq_apply() {   # <complete drop-in content, or empty to remove>
-    _gd_old="$(cat "$GW_DNSMASQ_CONF" 2>/dev/null || true)"
-    [ "$1" != "$_gd_old" ] || { [ -n "$1" ] || rm -f "$GW_DNSMASQ_CONF"; return; }
-    if [ -z "$1" ]; then rm -f "$GW_DNSMASQ_CONF" || return 1; fi
-    if have systemctl && systemctl is-active --quiet dnsmasq.service 2>/dev/null; then
-        _gd_restart=systemd
-    else
-        _gd_restart="$(_gw_dnsmasq_pids)"
-        [ -n "$_gd_restart" ] || return 1
+_gw_teardown() {
+    if have ip; then
+        while ip rule del pref "$GW_PREF" iif lo lookup "$GW_TABLE" 2>/dev/null; do :; done
+        while ip rule del pref 19 goto 21 2>/dev/null; do :; done
+        while ip rule del pref 21 nop 2>/dev/null; do :; done
+        ip route flush table "$GW_TABLE" 2>/dev/null || true
     fi
-    if [ -n "$1" ]; then
-        printf '%s\n' "$1" | atomic_write "$GW_DNSMASQ_CONF" 644 || return 1
-    fi
-    # SIGHUP refreshes caches and hosts files, but never rereads a conf-dir.
-    _gw_dnsmasq_reload "$_gd_restart" && return 0
-    # Teardown must leave the drop-in deleted even when the reload fails.
-    [ -n "$1" ] || return 1
-    # Not again on every guard run: each try restarts the LAN's DNS.
-    printf '%s\n' "$1" | atomic_write "$GW_REFUSED" 644 || true
-    if [ -n "$_gd_old" ]; then
-        printf '%s\n' "$_gd_old" | atomic_write "$GW_DNSMASQ_CONF" 644 || return 1
-    else
-        rm -f "$GW_DNSMASQ_CONF" || return 1
-    fi
-    if [ "$_gd_restart" != systemd ]; then
-        _gd_restart="$(_gw_dnsmasq_pids)"
-    fi
-    [ -z "$_gd_restart" ] || _gw_dnsmasq_reload "$_gd_restart" || true
-    return 1
+    _gw_hosts_write "" || return 1
+    rm -f "$GW_STATE" "$GW_RESOLVED"
 }
 
 gw_routes_down() {
-    GW_DNSMASQ_DIR="$(_gw_dnsmasq_dir)"
-    GW_DNSMASQ_CONF="$GW_DNSMASQ_DIR/$GW_DNSMASQ_DROP_IN"
-    _gd_found=0
-    _gd_error=""
-    if [ -f "$GW_DNSMASQ_CONF" ]; then
-        _gw_dnsmasq_apply "" || _gd_error="could not remove gateway routes from dnsmasq"
-        _gd_found=1
-    fi
-    if [ -z "$GW_DNSMASQ_OVERRIDE" ]; then
-        for _gd_dir in "$GW_DNSMASQ_DHCP_DIR" "$GW_DNSMASQ_LEGACY_DIR"; do
-            if [ -f "$_gd_dir/$GW_DNSMASQ_DROP_IN" ]; then
-                rm -f "$_gd_dir/$GW_DNSMASQ_DROP_IN" \
-                    || _gd_error="${_gd_error:-could not remove stale dnsmasq gateway routes}"
-                _gd_found=1
-            fi
-        done
-    fi
-    # A gateway that never enabled the feature has no table or chains to clear.
-    if [ ! -f "$GW_STATE" ] && [ "$_gd_found" = 0 ]; then
+    if [ ! -f "$GW_STATE" ] && ! grep -qF "$GW_HOSTS_TAG" "$GW_HOSTS" 2>/dev/null; then
         rm -f "$GW_ERROR"
-        return
-    fi
-    _gw_kernel_down
-    rm -f "$GW_STATE" "$GW_REFUSED" || _gd_error="${_gd_error:-could not remove gateway routing state}"
-    if [ -n "$_gd_error" ]; then _gw_error "$_gd_error"; return 1; fi
-    rm -f "$GW_ERROR"
-}
-
-_gw_kernel_down() {
-    _gw_chain_down iptables mangle OUTPUT "$GW_OUT_CHAIN"
-    _gw_chain_down iptables nat POSTROUTING "$GW_NAT_CHAIN"
-    _gw_chain_down ip6tables filter OUTPUT "$GW_V6_CHAIN"
-    if have ip; then
-        while ip rule del pref "$GW_PREF" fwmark "$GW_MARK" lookup "$GW_TABLE" 2>/dev/null; do :; done
-        ip route flush table "$GW_TABLE" 2>/dev/null || true
-    fi
-    if have ipset; then
-        ipset destroy "$GW_SET_V4" 2>/dev/null || true
-        ipset destroy "$GW_SET_V6" 2>/dev/null || true
-    fi
-}
-
-_gw_output_jump() {   # <iptables binary> <table> <chain>
-    if "$1" -w -t "$2" -S OUTPUT 2>/dev/null | awk -v jump="-A OUTPUT -j $3" '
-        /^-A OUTPUT / { first = ($0 == jump); exit }
-        END { exit !first }'; then
         return 0
     fi
-    while "$1" -w -t "$2" -D OUTPUT -j "$3" 2>/dev/null; do :; done
-    "$1" -w -t "$2" -I OUTPUT 1 -j "$3" 2>/dev/null
-}
-
-_gw_output_rules() {
-    iptables -w -t mangle -N "$GW_OUT_CHAIN" 2>/dev/null || true
-    # Insert exemptions before the classifier even when repairing a live chain.
-    for _go_net in 224.0.0.0/4 192.168.0.0/16 172.16.0.0/12 169.254.0.0/16 127.0.0.0/8 10.0.0.0/8; do
-        _gw_rule iptables mangle -I "$GW_OUT_CHAIN" -d "$_go_net" -j RETURN || return 1
-    done
-    _gw_rule iptables mangle -I "$GW_OUT_CHAIN" -o lo -j RETURN || return 1
-    _gw_rule iptables mangle -I "$GW_OUT_CHAIN" -m owner --uid-owner "$SERVICE_USER" -j RETURN || return 1
-    _gw_rule iptables mangle -A "$GW_OUT_CHAIN" \
-        -m set --match-set "$GW_SET_V4" dst -j MARK --set-xmark "$GW_MARK" || return 1
-    _gw_output_jump iptables mangle "$GW_OUT_CHAIN"
-}
-
-_gw_ipv6_rules() {
-    if _ipv6_enabled && have ip6tables; then
-        ip6tables -w -t filter -N "$GW_V6_CHAIN" 2>/dev/null || true
-        _gw_rule ip6tables filter -I "$GW_V6_CHAIN" -o lo -j RETURN \
-            && _gw_rule ip6tables filter -I "$GW_V6_CHAIN" -m owner --uid-owner "$SERVICE_USER" -j RETURN \
-            && _gw_rule ip6tables filter -A "$GW_V6_CHAIN" \
-                -m set --match-set "$GW_SET_V6" dst -j REJECT --reject-with icmp6-addr-unreachable \
-            && _gw_output_jump ip6tables filter "$GW_V6_CHAIN"
-    else
-        _gw_chain_down ip6tables filter OUTPUT "$GW_V6_CHAIN"
-    fi
-}
-
-_gw_route_path() {   # <unit state> <live WireGuard client interface or empty>
-    iptables -w -t nat -N "$GW_NAT_CHAIN" 2>/dev/null || true
-    if [ "$1" = active ] && ingress_active && [ "$LAN_ROUTE" = on ] \
-        && [ -n "$(ip -o link show dev "$INGRESS_LR" up 2>/dev/null)" ] \
-        && [ -z "$(_ingress_rt_blocker)" ]; then
-        ip route replace default via "$INGRESS_LR_NS_IP" dev "$INGRESS_LR" table "$GW_TABLE" metric 10 || return 1
-    elif [ "$1" = active ] && [ -n "$2" ]; then
-        if ! iptables -w -t nat -C "$GW_NAT_CHAIN" -o "$2" -m mark --mark "$GW_MARK" -j MASQUERADE 2>/dev/null; then
-            iptables -w -t nat -F "$GW_NAT_CHAIN" || return 1
-            _gw_rule iptables nat -A "$GW_NAT_CHAIN" -o "$2" -m mark --mark "$GW_MARK" -j MASQUERADE || return 1
-        fi
-        _gw_rule iptables nat -I POSTROUTING -j "$GW_NAT_CHAIN" || return 1
-        ip route replace default dev "$2" table "$GW_TABLE" metric 10
-        return
-    else
-        ip route del default table "$GW_TABLE" metric 10 2>/dev/null || true
-    fi
-    iptables -w -t nat -F "$GW_NAT_CHAIN"
+    _gw_teardown || { _gw_error "could not remove proxy-unifi's lines from $GW_HOSTS"; return 1; }
+    rm -f "$GW_ERROR"
 }
 
 _gw_inner_dns() {   # the first IPv4 tunnel resolver, if any
@@ -1799,105 +1700,87 @@ _gw_inner_dns() {   # the first IPv4 tunnel resolver, if any
 
 gw_routes_reconcile() {   # <unit state>
     [ "$GW_ROUTES" = on ] || { gw_routes_down; return; }
-    for _gw_dep in ip iptables ipset; do
-        have "$_gw_dep" || { _gw_error "$_gw_dep is required for gateway routes"; return 1; }
-    done
-    GW_DNSMASQ_DIR="$(_gw_dnsmasq_dir)"
-    GW_DNSMASQ_CONF="$GW_DNSMASQ_DIR/$GW_DNSMASQ_DROP_IN"
-    [ -d "$GW_DNSMASQ_DIR" ] || { _gw_error "dnsmasq drop-in directory is missing: $GW_DNSMASQ_DIR"; return 1; }
+    have ip || { _gw_error "ip is required for UniFi update routes"; return 1; }
     if [ -f "$GW_STATE" ]; then
         _gw_reconcile "$1"
         return
     fi
     if ! mkdir -p "$INGRESS_RUN" || ! : > "$GW_STATE"; then
-        _gw_error "could not record gateway routing state"; return 1
+        _gw_error "could not record UniFi update routing state"; return 1
     fi
     _gw_reconcile "$1" && return 0
-    _gw_kernel_down
-    rm -f "$GW_STATE" || true
+    _gw_teardown || true
     return 1
 }
 
 _gw_reconcile() {   # <unit state>
-    if ! ipset create "$GW_SET_V4" hash:ip family inet timeout 3600 -exist \
-        || ! ipset create "$GW_SET_V6" hash:ip family inet6 timeout 3600 -exist; then
-        _gw_error "could not create gateway DNS address sets"; return 1
-    fi
-
-    # These names resolve through the tunnel whenever the UniFi client exists, up
-    # or not: Ubiquiti answers by the resolver's region (a geo-block address),
-    # and a drop-in that followed the tunnel's health would restart the LAN's
-    # dnsmasq on every change.
-    _gw_dns_if="$(unifi_client_if)"
+    _gw_uid="$(id -u "$SERVICE_USER" 2>/dev/null)" || _gw_uid=""
+    _uint "$_gw_uid" || { _gw_error "the $SERVICE_USER account is missing"; return 1; }
     _gw_if=""
-    _gw_state=inactive
     if [ "$1" = active ] && service_healthy; then
-        _gw_state=active
-        _gw_if="$_gw_dns_if"
+        _gw_if="$(unifi_client_if)"
         if [ -n "$_gw_if" ] && [ -z "$(ip -o link show dev "$_gw_if" up 2>/dev/null)" ]; then _gw_if=""; fi
     fi
-    _gw_names="$(printf '%s' "$GW_ROUTES_DOMAINS" | tr ',' '/')"
-    _gw_ipset="ipset=/$_gw_names/$GW_SET_V4,$GW_SET_V6"
-    _gw_conf="$_gw_ipset"
-    if [ -n "$_gw_dns_if" ]; then
-        _gw_dns="$(_gw_inner_dns)" || { _gw_error "could not read tunnel DNS settings"; return 1; }
-        [ -z "$_gw_dns" ] || _gw_conf="$(printf '%s\nserver=/%s/%s@%s' "$_gw_ipset" "$_gw_names" "$_gw_dns" "$_gw_dns_if")"
+    # Pins for listed names stay until a fresh answer replaces them: a name the
+    # resolver did not answer keeps its earlier addresses.
+    _gw_pins="$(_gw_pins | awk -v list=",$GW_ROUTES_DOMAINS," 'index(list, "," $2 ",")')"
+    if [ -n "$_gw_if" ] && { [ "$(cat "$GW_RESOLVED" 2>/dev/null)" != "$GW_ROUTES_DOMAINS" ] \
+        || [ -z "$(find "$GW_RESOLVED" -mmin -10 2>/dev/null)" ]; }; then
+        _gw_dns="$(_gw_inner_dns)"
+        [ -n "$_gw_dns" ] || { _gw_error "UniFi update routes need an IPv4 address in WireGuard settings > DNS resolvers"; return 1; }
+        _gw_new="$(_gw_resolve "$_gw_if" "$_gw_dns" "$GW_ROUTES_DOMAINS")" || _gw_new=""
+        _gw_pins="$({ printf '%s\n' "$_gw_new" | sed 's/^/n /'; printf '%s\n' "$_gw_pins" | sed 's/^/o /'; } \
+            | awk -v list=",$GW_ROUTES_DOMAINS," 'NF == 3 && index(list, "," $3 ",") && !seen[$2 " " $3]++ {
+                if ($1 == "n") { fresh[$3] = 1; print $2, $3 } else if (!fresh[$3]) print $2, $3 }')"
+        printf '%s\n' "$GW_ROUTES_DOMAINS" | atomic_write "$GW_RESOLVED" 644 || true
     fi
-    _gw_domains_changed=0
-    if [ -f "$GW_DNSMASQ_CONF" ] && ! grep -Fxq "$_gw_ipset" "$GW_DNSMASQ_CONF"; then
-        _gw_domains_changed=1
-    fi
-    if [ "$GW_ROUTES_FAIL_CLOSED" = on ]; then
-        ip route replace prohibit default table "$GW_TABLE" metric 1000 \
-            || { _gw_error "could not install gateway fail-closed route"; return 1; }
-    else
-        ip route del prohibit default table "$GW_TABLE" metric 1000 2>/dev/null || true
-    fi
-    if ! _gw_route_path "$_gw_state" "$_gw_if"; then
-        ip route del default table "$GW_TABLE" metric 10 2>/dev/null || true
-        _gw_error "could not configure gateway route or masquerade"; return 1
-    fi
-    ip rule show | grep -Eq "^$GW_PREF:[[:space:]]+from all fwmark $GW_MARK lookup $GW_TABLE( |$)" \
-        || ip rule add pref "$GW_PREF" fwmark "$GW_MARK" lookup "$GW_TABLE" \
-        || { _gw_error "could not install gateway policy rule"; return 1; }
-    if ! _gw_ipv6_rules || ! _gw_output_rules; then
-        _gw_error "could not install gateway OUTPUT rules"; return 1
-    fi
-    if [ -f "$GW_REFUSED" ] && [ "$(cat "$GW_REFUSED")" = "$_gw_conf" ]; then
-        _gw_error "dnsmasq did not come back with these routes; change a setting to try again"; return 1
-    fi
-    _gw_dnsmasq_apply "$_gw_conf" \
-        || { _gw_error "could not apply gateway routes to dnsmasq"; return 1; }
-    if [ "$_gw_domains_changed" = 1 ]; then
-        if ! ipset flush "$GW_SET_V4" || ! ipset flush "$GW_SET_V6"; then
-            _gw_error "could not clear addresses for previous gateway domains"; return 1
+    _gw_hosts_write "$_gw_pins" || { _gw_error "could not write $GW_HOSTS"; return 1; }
+
+    # While the proxy is down the pins stay (a wrong address breaks nothing more
+    # than the block did); the routes go, or become prohibit when blocked.
+    _gw_want="$(printf '%s\n' "$_gw_pins" | awk -v dev="$_gw_if" -v closed="$GW_ROUTES_FAIL_CLOSED" '
+        NF == 2 && !seen[$1]++ { if (dev != "") print $1 " dev " dev; else if (closed == "on") print "prohibit " $1 }' | sort)"
+    _gw_have="$(ip -4 route show table "$GW_TABLE" 2>/dev/null | awk '
+        $1 == "prohibit" { print "prohibit " $2; next }
+        { for (i = 2; i < NF; i++) if ($i == "dev") { print $1 " dev " $(i + 1); next } }' | sort)"
+    if [ "$_gw_want" != "$_gw_have" ]; then
+        ip route flush table "$GW_TABLE" 2>/dev/null || true
+        if ! printf '%s\n' "$_gw_want" | while read -r _gw_a _gw_b _gw_c; do
+            case "$_gw_a" in
+                "") : ;;
+                prohibit) ip route replace prohibit "$_gw_b/32" table "$GW_TABLE" || exit 1 ;;
+                *) ip route replace "$_gw_a/32" dev "$_gw_c" table "$GW_TABLE" || exit 1 ;;
+            esac
+        done; then
+            _gw_error "could not install the UniFi update routes"; return 1
         fi
     fi
-
-    rm -f "$GW_ERROR"
+    # The goto needs its target first: without it the kernel skips the goto.
+    if ! { _gw_rule 21 nop nop \
+        && _gw_rule 19 "uidrange $_gw_uid-$_gw_uid" uidrange "$_gw_uid-$_gw_uid" goto 21 \
+        && _gw_rule "$GW_PREF" "iif lo lookup $GW_TABLE" iif lo lookup "$GW_TABLE"; }; then
+        _gw_error "could not install the UniFi update routing rules"; return 1
+    fi
+    if [ -n "$_gw_if" ] && [ -z "$_gw_pins" ]; then
+        _gw_error "no addresses yet: the DNS resolver did not answer through the tunnel" || true
+    else
+        rm -f "$GW_ERROR"
+    fi
 }
 
 gw_routes_status() {
     if [ "$GW_ROUTES" = off ]; then
         echo "unifi updates: direct (Updates > 6 sends them through the proxy)"
     else
-        _gs_path="$(ip route show table "$GW_TABLE" 2>/dev/null | awk '
-            $1 == "default" && / metric 10( |$)/ {
-                for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit }
-            }')"
-        [ -n "$_gs_path" ] || _gs_path="proxy down"
+        _gs_dev="$(ip -4 route show table "$GW_TABLE" 2>/dev/null | awk '
+            { for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }')"
+        [ -n "$_gs_dev" ] || _gs_dev="proxy down"
         if [ "$GW_ROUTES_FAIL_CLOSED" = on ]; then _gs_down=blocked; else _gs_down="normal internet"; fi
-        _gs_ipv6="disabled"
-        if _ipv6_enabled; then
-            if ip6tables -w -C OUTPUT -j "$GW_V6_CHAIN" 2>/dev/null \
-                && ip6tables -w -C "$GW_V6_CHAIN" -m set --match-set "$GW_SET_V6" dst \
-                    -j REJECT --reject-with icmp6-addr-unreachable 2>/dev/null; then
-                _gs_ipv6="reject -> IPv4 fallback"
-            else _gs_ipv6="unavailable"; fi
-        fi
-        _gs_v4="$(ipset list "$GW_SET_V4" 2>/dev/null | awk '/^Number of entries:/ { print $4 }')"
-        _gs_v6="$(ipset list "$GW_SET_V6" 2>/dev/null | awk '/^Number of entries:/ { print $4 }')"
-        echo "unifi updates: via $_gs_path (when down: $_gs_down), $(printf '%s\n' "$GW_ROUTES_DOMAINS" | tr ',' '\n' | wc -l | tr -d ' ') domains, addresses seen IPv4 ${_gs_v4:-0} IPv6 ${_gs_v6:-0}, IPv6: $_gs_ipv6"
+        echo "unifi updates: via $_gs_dev (when down: $_gs_down), $(printf '%s\n' "$GW_ROUTES_DOMAINS" | tr ',' '\n' | wc -l | tr -d ' ') domains, $(_gw_pins | awk '{ print $1 }' | sort -u | wc -l | tr -d ' ') addresses pinned in $GW_HOSTS"
+        _gs_other="$(awk -v tag="$GW_HOSTS_TAG" -v list=",$GW_ROUTES_DOMAINS," '
+            !index($0, tag) { sub(/#.*/, ""); for (i = 2; i <= NF; i++) if (index(list, "," tolower($i) ",")) print tolower($i) }' \
+            "$GW_HOSTS" 2>/dev/null | sort -u | paste -sd, -)"
+        [ -z "$_gs_other" ] || c_ylw "unifi updates: $GW_HOSTS has other lines for $_gs_other; the first line for a name wins"
     fi
     if [ -s "$GW_ERROR" ]; then c_ylw "unifi updates error: $(cat "$GW_ERROR")"; fi
 }
@@ -3120,7 +3003,7 @@ cmd_set() {
                     GW_ROUTES_DOMAINS="$_gs_left" ;;
                 *) fatal "unknown value for $key" ;;
             esac
-            rm -f "$GW_REFUSED"        # a setting changed: dnsmasq may be tried again
+            rm -f "$GW_RESOLVED"       # ask through the tunnel again now
             txn_begin gateway-routes
             save_settings
             if ! gw_routes_reconcile "$(_unit_state)"; then

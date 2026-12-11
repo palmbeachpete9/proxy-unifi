@@ -299,8 +299,8 @@ traffic and the LAN keep their routes.
 Run `proxy` → **20. Updates** → **6. UniFi OS & Applications updates**:
 
 1. **On / Off**.
-2. **Domains**: add a domain, remove one, or restore the defaults. A domain
-   includes its subdomains. The defaults cover the update checks
+2. **Domains**: add a domain, remove one, or restore the defaults. Each entry is
+   one exact host name (not its subdomains). The defaults cover the update checks
    (`fw-update.ui.com`, `fw-update.ubnt.com`), the firmware files
    (`fw-download.ui.com`, `fw-download.ubnt.com`), the application channels
    (`apt.artifacts.ui.com`, `apt-beta.artifacts.ui.com`,
@@ -309,23 +309,24 @@ Run `proxy` → **20. Updates** → **6. UniFi OS & Applications updates**:
 3. **When the proxy is down**: connections to these domains use the normal internet
    (the default) or are blocked.
 
-**Check status** shows the path, the number of addresses seen, and any error.
+**Check status** shows the path, the number of pinned addresses, and any error.
 Changes apply without restarting the proxy core.
 
-How it works: the gateway's dnsmasq looks these names up through the tunnel (to the
-first IPv4 address under **9. Change WireGuard settings** → **3. DNS resolvers**)
-and records the addresses it answers with; the gateway's own connections to those
-addresses then go through the tunnel. LAN clients that look up the same names get
-the same answers, through the tunnel. dnsmasq restarts, a second or two without
-DNS for the LAN, only when the domains change or the UniFi VPN client appears or
-goes away; if it does not come back with the new settings, the old ones are put
-back and it is not tried again until you change a setting.
+How it works: every 10 minutes, and right after a change, proxy-unifi asks for the
+addresses of these names through the tunnel (from the first IPv4 address under
+**9. Change WireGuard settings** → **3. DNS resolvers**) and pins them in
+`/etc/hosts`, which the gateway reads before any DNS server, Tailscale's included.
+Its lines end with `# proxy-unifi: UniFi updates`; other lines are left as they
+are. A routing rule then sends the gateway's own connections to those addresses
+through the tunnel; the proxy's own connections keep the normal route, so its
+server can share an address with an update host. While the proxy is down the pins
+stay; a name the resolver does not answer keeps its earlier addresses. Turning the
+option off removes the lines and the rules.
 
-Limits: IPv4 only (IPv6 connections to these addresses are refused, so downloads
-fall back to IPv4); other sites on the same CDN address also take the tunnel for up
-to an hour; lookups that do not go through the gateway's dnsmasq are not seen. It
-needs `ip`, `iptables`, `ipset` and a dnsmasq with ipset support (UniFi OS has
-them). Avoid listing the same domain in a UniFi Policy Engine domain rule.
+Limits: IPv4 only (only IPv4 addresses are pinned, so the gateway uses IPv4 for
+these names). LAN clients keep their own DNS and routes for these names. If
+`/etc/hosts` has your own lines for a listed name, the first line wins: **Check
+status** names them, so you can delete yours.
 
 ## Subscriptions and JSON pools
 
