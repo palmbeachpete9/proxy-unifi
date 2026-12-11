@@ -218,5 +218,69 @@ class InstallerRollbackTests(unittest.TestCase):
                     self.assertEqual(reloads, ["daemon-reload old"], calls)
 
 
+class HealthReasonTests(unittest.TestCase):
+    def test_reason_lists_only_the_wireguard_port(self):
+        script = ("WG_PORT=5182 SERVICE_NAME=proxy-unifi\n"
+                  "systemctl() { echo ActiveState=active; }\ningress_active() { return 1; }\n"
+                  "ss() { echo 'State Recv-Q Send-Q Local Address:Port Peer Address:Port Process'\n"
+                  "       echo 'UNCONN 0 0 0.0.0.0:51821 0.0.0.0:* users:((\"other\",pid=7,fd=3))'\n"
+                  "       echo 'UNCONN 0 0 127.0.0.1:5182 0.0.0.0:* users:((\"xray\",pid=8,fd=3))'; }\n"
+                  + function(CLI, "health_why") + "\nhealth_why\n")
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                out = subprocess.run([shell, "-c", script], text=True, timeout=20,
+                                     stdout=subprocess.PIPE).stdout
+                self.assertIn("xray", out)
+                self.assertNotIn("other", out)
+
+
+class RouteDiagnosticTests(unittest.TestCase):
+    """The LAN-route diagnostic reads the routes itself: the CLI has no
+    status or set command (everything is in its menu)."""
+
+    def test_finds_the_lan_route_table_without_the_cli(self):
+        with tempfile.TemporaryDirectory(prefix="proxy-diag-") as tmp:
+            bin_dir = Path(tmp)
+            stubs = {
+                "ip": "case \"$*\" in\n"
+                      "  'route show table all') echo 'default via 169.254.78.2 dev pu-lr0 table 201 metric 1'\n"
+                      "      echo 'default dev wgclt1 table 201 proto static' ;;\n"
+                      "  'route show table 201') echo 'default via 169.254.78.2 dev pu-lr0 metric 1' ;;\n"
+                      "  *) : ;;\nesac\n",
+                "proxy": "echo called >> \"%s/proxy-called\"; exit 1\n" % tmp,
+                "curl": "echo '200 1250000'\n",
+                "python3": "echo 10\n",
+                "uname": "echo 5.4.213\n",
+            }
+            for name, body in stubs.items():
+                path = bin_dir / name
+                path.write_text("#!/bin/sh\n" + body)
+                path.chmod(0o755)
+            env = dict(os.environ, PATH="%s:/usr/bin:/bin" % bin_dir)
+            for shell in SHELLS:
+                with self.subTest(shell=shell):
+                    result = subprocess.run([shell, str(ROOT / "tools" / "lan-route-diag.sh")],
+                                            env=env, text=True, timeout=30,
+                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn("lan route: on via table 201", result.stdout)
+                    self.assertFalse((bin_dir / "proxy-called").exists())
+
+    def test_without_lan_route_it_names_the_menu_item(self):
+        with tempfile.TemporaryDirectory(prefix="proxy-diag-") as tmp:
+            stub = Path(tmp) / "ip"
+            stub.write_text("#!/bin/sh\n:\n")
+            stub.chmod(0o755)
+            env = dict(os.environ, PATH="%s:/usr/bin:/bin" % tmp)
+            for shell in SHELLS:
+                with self.subTest(shell=shell):
+                    result = subprocess.run([shell, str(ROOT / "tools" / "lan-route-diag.sh")],
+                                            env=env, text=True, timeout=30,
+                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn("LAN route", result.stdout)
+                    self.assertNotIn("proxy set", result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

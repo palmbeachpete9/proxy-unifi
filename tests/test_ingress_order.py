@@ -72,6 +72,12 @@ elif operation == "-I":
 elif operation == "-A":
     chains[chain].append(rule)
     changed = True
+elif operation == "-D":
+    if rule in chains.get(chain, []):
+        chains[chain].remove(rule)
+        changed = True
+    else:
+        code = 1
 elif operation == "-F":
     chains[chain] = []
     changed = True
@@ -85,11 +91,21 @@ raise SystemExit(code)
 '''
 
 
-def inventory(input_rules, fail=False):
-    return {
+VETH_DROP = ["-i", "pu-veth0", "-j", "DROP"]
+FWD_FOREIGN = ["-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"]
+LR_FORWARD = [["-i", "pu-lr0", "-m", "conntrack", "--ctdir", "ORIGINAL", "-j", "DROP"],
+              ["-i", "pu-lr0", "-m", "conntrack", "!", "--ctstate", "ESTABLISHED,RELATED", "-j", "DROP"]]
+LR_INPUT = [["-i", "pu-lr0", "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED",
+             "--ctdir", "REPLY", "-j", "ACCEPT"], ["-i", "pu-lr0", "-j", "DROP"]]
+LR_MSS = ["-o", "pu-lr0", "-p", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-j", "TCPMSS",
+          "--clamp-mss-to-pmtu"]
+
+
+def inventory(input_rules, fail=False, forward=None, lan_route=False):
+    state = {
         "filter": {
             "INPUT": input_rules,
-            "FORWARD": [["-i", "pu-veth0", "-j", "DROP"]],
+            "FORWARD": [VETH_DROP] if forward is None else forward,
             "PROXY_UNIFI_WG": [["-p", "udp", "--dport", "51821", "!", "-i", "lo", "-j", "DROP"]],
             "PROXY_UNIFI_IN": [
                 ["-i", "pu-veth0", "-m", "mark", "--mark", "0x4000/0x4000", "-j", "ACCEPT"],
@@ -110,16 +126,20 @@ def inventory(input_rules, fail=False):
         "mutations": [],
         "fail_input_insert": fail,
     }
+    if lan_route:
+        state["filter"]["PROXY_UNIFI_IN"][:0] = LR_INPUT
+        state["mangle"]["POSTROUTING"] = [LR_MSS]
+    return state
 
 
-class IngressOrderingTests(unittest.TestCase):
+class FirewallCase(unittest.TestCase):
     shells = [shell for shell in ("dash", "bash") if shutil.which(shell)]
 
-    def run_case(self, shell, initial, command, fail=False):
+    def run_case(self, shell, initial, command, fail=False, forward=None, lan_route=False):
         with tempfile.TemporaryDirectory(prefix="proxy-ingress-order-") as tmp:
             work = Path(tmp)
             state_path = work / "firewall.json"
-            state_path.write_text(json.dumps(inventory(initial, fail)))
+            state_path.write_text(json.dumps(inventory(initial, fail, forward, lan_route)))
             mock = work / "iptables"
             mock.write_text(MOCK)
             mock.chmod(0o755)
@@ -127,8 +147,13 @@ class IngressOrderingTests(unittest.TestCase):
             helpers = "\n".join(function(name) for name in (
                 "_fw_rule", "_input_first", "_fw_jump_first", "_fw_lock_one", "fw_lock",
                 "_ingress_step", "_ingress_chain_rules", "_ingress_chain_each",
-                "_ingress_rules_ok", "_ingress_rules_add",
-            ))
+                "_ingress_rules_ok", "_ingress_rules_add", "_forward_lead",
+            ) + (("_ingress_rt_ok", "_ingress_rt_add", "_ingress_rt_del") if lan_route else ()))
+            lan = ("LAN_ROUTE=on INGRESS_LR=pu-lr0 INGRESS_RUN=%s\n"
+                   "_ingress_rt_blocker() { :; }\n_ingress_rt_route() { :; }\n" % work
+                   if lan_route else
+                   "LAN_ROUTE=off INGRESS_LR=pu-lr0\n"
+                   "_ingress_rt_ok() { return 0; }\n_ingress_rt_add() { return 0; }\n")
             script.write_text("""set -eu
 INGRESS_PREF=10 INGRESS_VETH=pu-veth0 INGRESS_TABLE=7707
 INGRESS_HOST_IP=169.254.77.1 INGRESS_PORT=41820 INGRESS_MARK=0x4000/0x4000
@@ -138,8 +163,6 @@ load_settings() { :; }
 have() { command -v "$1" >/dev/null 2>&1; }
 err() { printf '%s\\n' "$*" >&2; }
 _ipv6_enabled() { return 1; }
-_ingress_rt_ok() { return 0; }
-_ingress_rt_add() { return 0; }
 ip() {
     case "$*" in
         'rule show') echo '10: from all iif pu-veth0 lookup 7707' ;;
@@ -148,12 +171,15 @@ ip() {
         *) printf 'unexpected ip call: %s\\n' "$*" >&2; return 1 ;;
     esac
 }
-""" + helpers + "\n" + command + "\n")
+""" + lan + helpers + "\n" + command + "\n")
             env = dict(os.environ, FW_STATE=str(state_path), PATH=str(work) + os.pathsep + os.environ["PATH"])
             result = subprocess.run([shutil.which(shell), str(script)], env=env, text=True,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
             return result, json.loads(state_path.read_text())
 
+
+
+class IngressOrderingTests(FirewallCase):
     def test_correct_ingress_order_is_left_alone(self):
         for shell in self.shells:
             with self.subTest(shell=shell):
@@ -216,6 +242,39 @@ ip() {
                 result, state = self.run_case(shell, initial, "_ingress_rules_ok || _ingress_rules_add", fail=True)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(state["filter"]["INPUT"], initial)
+
+
+class ForwardOrderTests(FirewallCase):
+    """UniFi may put its own FORWARD rules first on a reload; -C still finds
+    the project's drops further down, where they no longer decide."""
+
+    def test_tunnel_drop_behind_a_foreign_rule_is_put_first_once(self):
+        for shell in self.shells:
+            with self.subTest(shell=shell):
+                result, state = self.run_case(shell, [INGRESS, WG], "_ingress_rules_ok", forward=[FWD_FOREIGN, VETH_DROP])
+                self.assertNotEqual(result.returncode, 0)
+                result, state = self.run_case(
+                    shell, [INGRESS, WG],
+                    "_ingress_rules_ok || _ingress_rules_add; _ingress_rules_ok || _ingress_rules_add; _ingress_rules_ok",
+                    forward=[FWD_FOREIGN, VETH_DROP])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(state["filter"]["FORWARD"], [VETH_DROP, FWD_FOREIGN, VETH_DROP])
+
+    def test_lan_route_drops_behind_a_foreign_rule_are_put_first(self):
+        for shell in self.shells:
+            with self.subTest(shell=shell):
+                good = LR_FORWARD + [VETH_DROP, FWD_FOREIGN]
+                result, _ = self.run_case(shell, [INGRESS, WG], "_ingress_rules_ok", forward=good, lan_route=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                stale = [VETH_DROP, FWD_FOREIGN] + LR_FORWARD
+                result, _ = self.run_case(shell, [INGRESS, WG], "_ingress_rules_ok", forward=stale, lan_route=True)
+                self.assertNotEqual(result.returncode, 0)
+                result, state = self.run_case(shell, [INGRESS, WG], "_ingress_rules_ok || _ingress_rules_add; _ingress_rules_ok",
+                                              forward=stale, lan_route=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                forward = state["filter"]["FORWARD"]
+                self.assertEqual(sorted(map(tuple, forward[:3])), sorted(map(tuple, LR_FORWARD + [VETH_DROP])))
+                self.assertEqual(sum(rule in LR_FORWARD for rule in forward), 2)
 
 
 if __name__ == "__main__":

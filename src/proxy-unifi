@@ -1863,6 +1863,18 @@ _ingress_rt_route() {
         table "$_rr_tbl" metric "$INGRESS_RT_METRIC"
 }
 
+# How many rules for <link> lead FORWARD, before any rule of another: UniFi
+# may put its own first when it reloads its firewall, and -C finds a rule
+# anywhere in the chain.
+_forward_lead() {   # <link>
+    iptables -S FORWARD 2>/dev/null | awk -v a="-i $INGRESS_VETH " -v b="-i $INGRESS_LR " -v want="-i $1 " '
+        !/^-A FORWARD / { next }
+        { line = $0 " " }
+        !index(line, a) && !index(line, b) { exit }
+        index(line, want) { n++ }
+        END { print n + 0 }'
+}
+
 _ingress_rt_ok() {
     [ "$LAN_ROUTE" = on ] && [ -z "$(_ingress_rt_blocker)" ] || return 0
     iptables -C "$INGRESS_IN_CHAIN" -i "$INGRESS_LR" -m conntrack --ctstate ESTABLISHED,RELATED \
@@ -1872,7 +1884,8 @@ _ingress_rt_ok() {
         && iptables -C FORWARD -i "$INGRESS_LR" -m conntrack ! --ctstate ESTABLISHED,RELATED \
             -j DROP 2>/dev/null \
         && iptables -t mangle -C POSTROUTING -o "$INGRESS_LR" -p tcp \
-            --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null
+            --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null \
+        && [ "$(_forward_lead "$INGRESS_LR")" -ge 2 ]
 }
 
 # Root-namespace rules of the mode; they name pu-lr0 before it exists.
@@ -1968,6 +1981,7 @@ _ingress_rules_ok() {
         && _ingress_chain_each -C \
         && _input_first iptables "$INGRESS_IN_CHAIN" "$FW_CHAIN" \
         && iptables -C FORWARD -i "$INGRESS_VETH" -j DROP 2>/dev/null \
+        && [ "$(_forward_lead "$INGRESS_VETH")" -ge 1 ] \
         && ip rule show 2>/dev/null | grep -q "^$INGRESS_PREF:.* iif $INGRESS_VETH .*lookup $INGRESS_TABLE" \
         && ip route show table "$INGRESS_TABLE" 2>/dev/null | grep -q '^local default dev lo' \
         && _ingress_rt_ok
@@ -1984,7 +1998,9 @@ _ingress_rules_add() {
             -j "$INGRESS_TP_CHAIN" || return 1
     _input_first iptables "$INGRESS_IN_CHAIN" "$FW_CHAIN" \
         || _ingress_step iptables -I INPUT 1 -j "$INGRESS_IN_CHAIN" || return 1
-    iptables -C FORWARD -i "$INGRESS_VETH" -j DROP 2>/dev/null \
+    # A copy behind another rule stays (deleting it by position could hit a
+    # rule UniFi inserted meanwhile); _ingress_rules_del removes every copy.
+    [ "$(_forward_lead "$INGRESS_VETH")" -ge 1 ] \
         || _ingress_step iptables -I FORWARD 1 -i "$INGRESS_VETH" -j DROP || return 1
     _ingress_step ip route replace local 0.0.0.0/0 dev lo table "$INGRESS_TABLE" || return 1
     ip rule show 2>/dev/null | grep -q "^$INGRESS_PREF:.* iif $INGRESS_VETH .*lookup $INGRESS_TABLE" \
@@ -2635,7 +2651,7 @@ restart_service() {
 # What the health check saw, for the error a failed start ends with.
 health_why() {
     _hw_unit="$(systemctl show -p ActiveState -p MainPID "$SERVICE_NAME" 2>/dev/null | tr '\n' ' ')"
-    _hw_port="$(ss -lunp 2>/dev/null | awk -v p=":$WG_PORT" 'index($0, p) { $1 = $1; print }' | head -n 2 | paste -sd '|' -)"
+    _hw_port="$(ss -lunp 2>/dev/null | awk -v port="$WG_PORT" '$0 ~ (":" port "([[:space:]]|$)") { $1 = $1; print }' | head -n 2 | paste -sd '|' -)"
     if ingress_active; then _hw_ki=on; else _hw_ki=off; fi
     echo "${_hw_unit}UDP $WG_PORT: ${_hw_port:-no listener}; kernel ingress $_hw_ki"
 }
