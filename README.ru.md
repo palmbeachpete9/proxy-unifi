@@ -303,8 +303,9 @@ Ubiquiti раздаёт обновления UniFi OS и приложений Un
    (`fw-update.ui.com`, `fw-update.ubnt.com`), файлы прошивок
    (`fw-download.ui.com`, `fw-download.ubnt.com`), каналы приложений
    (`apt.artifacts.ui.com`, `apt-beta.artifacts.ui.com`,
-   `apt-release-candidate.artifacts.ui.com`) и хранилище, откуда скачиваются их
-   пакеты (`jfrog-prod-usw2-shared-oregon-main.s3.amazonaws.com`).
+   `apt-release-candidate.artifacts.ui.com`), хранилище, откуда скачиваются их
+   пакеты (`jfrog-prod-usw2-shared-oregon-main.s3.amazonaws.com`), и изображения
+   устройств в UniFi (`static.ui.com`, `static.ubnt.com`).
 3. **Behaviour when tunnel is offline** — пока туннель не работает, соединения с
    этими доменами идут напрямую через WAN провайдера (по умолчанию) или блокируются.
 

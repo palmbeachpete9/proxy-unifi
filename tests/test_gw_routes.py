@@ -18,7 +18,8 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = (ROOT / "src" / "proxy-unifi").read_text(encoding="utf-8")
 SHELLS = list(dict.fromkeys(filter(None, (shutil.which("sh"), shutil.which("dash")))))
-DEFAULT_DOMAINS = "fw-update.ui.com,fw-update.ubnt.com,fw-download.ui.com,fw-download.ubnt.com,apt.artifacts.ui.com,apt-beta.artifacts.ui.com,apt-release-candidate.artifacts.ui.com,jfrog-prod-usw2-shared-oregon-main.s3.amazonaws.com"
+DEFAULT_DOMAINS = "fw-update.ui.com,fw-update.ubnt.com,fw-download.ui.com,fw-download.ubnt.com,apt.artifacts.ui.com,apt-beta.artifacts.ui.com,apt-release-candidate.artifacts.ui.com,jfrog-prod-usw2-shared-oregon-main.s3.amazonaws.com,static.ui.com,static.ubnt.com"
+OLD_DEFAULT_DOMAINS = "fw-update.ui.com,fw-update.ubnt.com,fw-download.ui.com,fw-download.ubnt.com,apt.artifacts.ui.com,apt-beta.artifacts.ui.com,apt-release-candidate.artifacts.ui.com,jfrog-prod-usw2-shared-oregon-main.s3.amazonaws.com"
 TAG = "# proxy-unifi: UniFi updates"
 HOSTS = "127.0.0.1\tlocalhost\n# a comment of the user's\n192.0.2.9 old.example.org\n"
 RULES = [["pref", "21", "nop"], ["pref", "19", "uidrange", "990-990", "goto", "21"],
@@ -207,6 +208,17 @@ class GatewayRoutesTests(unittest.TestCase):
     def test_defaults_cover_unifi_os_and_application_downloads(self):
         defaults = re.search(r'GW_ROUTES_DOMAINS_DEFAULT="([^"]+)"', SOURCE).group(1).split(",")
         self.assertEqual(sorted(defaults), sorted(DEFAULT_DOMAINS.split(",")))
+
+    def test_list_saved_with_the_old_defaults_follows_the_new_defaults(self):
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                f = Fixture(self, shell)
+                show = 'settings_defaults; load_settings; printf "%s\\n" "$GW_ROUTES_DOMAINS"'
+                f.settings.write_text(f'GW_ROUTES_DOMAINS="{OLD_DEFAULT_DOMAINS}"\n')
+                self.assertEqual(self.checked(f, show), DEFAULT_DOMAINS + "\n")
+                custom = OLD_DEFAULT_DOMAINS + ",updates.example.com"
+                f.settings.write_text(f'GW_ROUTES_DOMAINS="{custom}"\n')
+                self.assertEqual(self.checked(f, show), custom + "\n")
 
     def test_domains_normalize_and_deduplicate(self):
         for shell in SHELLS:

@@ -139,8 +139,8 @@ settings_defaults() {
     GW_ROUTES="off"
     # UniFi OS: the update check (fw-update.*) and the firmware files (all of them
     # on fw-download.ubnt.com). Applications: the apt channels, whose packages
-    # download from JFrog's S3 bucket.
-    GW_ROUTES_DOMAINS_DEFAULT="fw-update.ui.com,fw-update.ubnt.com,fw-download.ui.com,fw-download.ubnt.com,apt.artifacts.ui.com,apt-beta.artifacts.ui.com,apt-release-candidate.artifacts.ui.com,jfrog-prod-usw2-shared-oregon-main.s3.amazonaws.com"
+    # download from JFrog's S3 bucket. static.*: the device images UniFi shows.
+    GW_ROUTES_DOMAINS_DEFAULT="fw-update.ui.com,fw-update.ubnt.com,fw-download.ui.com,fw-download.ubnt.com,apt.artifacts.ui.com,apt-beta.artifacts.ui.com,apt-release-candidate.artifacts.ui.com,jfrog-prod-usw2-shared-oregon-main.s3.amazonaws.com,static.ui.com,static.ubnt.com"
     GW_ROUTES_DOMAINS="$GW_ROUTES_DOMAINS_DEFAULT"
     GW_ROUTES_FAIL_CLOSED="off"
     XRAY_ADDR="10.7.0.1/32"
@@ -213,7 +213,9 @@ load_settings() {
             LAN_ROUTE) case "$_value" in on|off) LAN_ROUTE="$_value" ;; esac ;;
             GW_ROUTES) case "$_value" in on|off) GW_ROUTES="$_value" ;; esac ;;
             GW_ROUTES_DOMAINS)
-                if _normalized="$(_gw_domains "$_value" 2>/dev/null)"; then
+                # A list saved while the defaults lacked static.* follows the defaults.
+                if _normalized="$(_gw_domains "$_value" 2>/dev/null)" \
+                    && [ "$_normalized" != "${GW_ROUTES_DOMAINS_DEFAULT%,static.ui.com,static.ubnt.com}" ]; then
                     GW_ROUTES_DOMAINS="$_normalized"
                 fi ;;
             GW_ROUTES_FAIL_CLOSED) case "$_value" in on|off) GW_ROUTES_FAIL_CLOSED="$_value" ;; esac ;;

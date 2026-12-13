@@ -301,8 +301,9 @@ Run `proxy` → **20. Updates** → **6. UniFi OS & Applications updates**:
    (`fw-update.ui.com`, `fw-update.ubnt.com`), the firmware files
    (`fw-download.ui.com`, `fw-download.ubnt.com`), the application channels
    (`apt.artifacts.ui.com`, `apt-beta.artifacts.ui.com`,
-   `apt-release-candidate.artifacts.ui.com`), and the storage their packages
-   download from (`jfrog-prod-usw2-shared-oregon-main.s3.amazonaws.com`).
+   `apt-release-candidate.artifacts.ui.com`), the storage their packages
+   download from (`jfrog-prod-usw2-shared-oregon-main.s3.amazonaws.com`), and the
+   device images UniFi shows (`static.ui.com`, `static.ubnt.com`).
 3. **Behaviour when tunnel is offline**: connections to these domains use the
    direct WAN path via ISP (the default) or are blocked.
 
