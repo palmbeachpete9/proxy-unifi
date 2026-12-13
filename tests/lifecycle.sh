@@ -584,7 +584,7 @@ grep -q '^AUTO_UPDATE="off"' "$T/root/etc/settings.env"
 printf '20\n6\n2\n1\nUpdates.Example.com\n\n0\n' | menu_input >/dev/null 2>&1
 grep -q '^GW_ROUTES_DOMAINS="fw-update.ui.com,.*,updates.example.com"' "$T/root/etc/settings.env"
 grep -q 'fw-download.ubnt.com' "$T/root/etc/settings.env"
-printf '20\n6\n2\n2\n9\n\n0\n' | menu_input >/dev/null 2>&1        # the 9th: the one added
+printf '20\n6\n2\n2\n11\n\n0\n' | menu_input >/dev/null 2>&1        # the 11th: the one added
 if grep -q 'updates.example.com' "$T/root/etc/settings.env"; then exit 1; fi
 printf '20\n6\n2\n2\n\n\n0\n' | menu_input > "$T/gw.out" 2>&1     # Enter keeps the list
 grep -q 'Unchanged' "$T/gw.out"
